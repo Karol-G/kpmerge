@@ -11,6 +11,14 @@ python kpmerge.py computer.kdbx phone.kdbx --label-a computer --label-b phone [-
 Options: `--keyfile-a/--keyfile-b` for key files, `--no-color`. Passwords are asked via a
 hidden prompt (`getpass`): they are not echoed and do not end up in the shell history.
 
+**Nothing stays in the terminal.** The whole session runs on the terminal's alternate screen
+(like `less`/`vim`), so nothing it shows enters the scrollback. The screen is wiped on exit,
+including after Ctrl-C, errors and SIGTERM/SIGHUP. Items taller than the terminal are paged.
+Afterwards only one line remains: the output path and counts, with no titles, usernames or
+passwords. The tool refuses to run when its input or output is redirected. It cannot protect
+against tools that record the raw terminal stream, such as `script`, tmux `pipe-pane`, terminal
+session logging, or running it through an assistant/IDE shell that captures output.
+
 ## How it works
 
 * Entries and groups are matched by their KeePass UUID (identical in both copies).

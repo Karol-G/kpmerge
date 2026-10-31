@@ -1,3 +1,4 @@
+import io
 import shutil
 import subprocess
 import sys
@@ -184,7 +185,9 @@ def test_cli_end_to_end(dbs):
     pexpect = pytest.importorskip("pexpect")
     out = dbs / "cli_out.kdbx"
     c = pexpect.spawn(sys.executable, [str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx"),
-                                       "-o", str(out), "--no-color"], encoding="utf-8", timeout=60)
+                                       "-o", str(out), "--no-color"], encoding="utf-8", timeout=30, dimensions=(200, 160))
+    log = io.StringIO()
+    c.logfile_read = log
     c.expect("Password for A")
     c.sendline("wrong")
     c.expect("Wrong password")
@@ -226,7 +229,11 @@ def test_cli_end_to_end(dbs):
     c.expect("Output file")
     c.sendline("")
     c.expect("verified")
+    c.expect("Press Enter to exit")
+    c.sendline("")
     c.expect(pexpect.EOF)
+    assert_nothing_leaks(log.getvalue())
+    assert "Merged database written to" in log.getvalue().rsplit(kpmerge.Screen.LEAVE, 1)[1]
     kp = PyKeePass(str(out), password="newpw")
     assert kp.find_groups(name="Email", first=True) is not None
     assert one(kp, "Bank").password == "bank-A-new"
@@ -237,7 +244,9 @@ def test_cli_quit_writes_nothing(dbs):
     pexpect = pytest.importorskip("pexpect")
     out = dbs / "never.kdbx"
     c = pexpect.spawn(sys.executable, [str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx"),
-                                       "-o", str(out), "--no-color"], encoding="utf-8", timeout=60)
+                                       "-o", str(out), "--no-color"], encoding="utf-8", timeout=30, dimensions=(200, 160))
+    log = io.StringIO()
+    c.logfile_read = log
     c.expect("Password for A")
     c.sendline("passA")
     c.expect("Password for B")
@@ -251,6 +260,68 @@ def test_cli_quit_writes_nothing(dbs):
     c.expect("Nothing was written")
     c.expect(pexpect.EOF)
     assert not out.exists()
+    assert_nothing_leaks(log.getvalue())
+
+
+def test_cli_ctrl_c_restores_screen(dbs):
+    pexpect = pytest.importorskip("pexpect")
+    c = pexpect.spawn(sys.executable, [str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx"),
+                                       "--no-color"], encoding="utf-8", timeout=30, dimensions=(200, 160))
+    log = io.StringIO()
+    c.logfile_read = log
+    c.expect("Password for A")
+    c.sendline("passA")
+    c.expect("Password for B")
+    c.sendline("passB")
+    c.expect("Press Enter")
+    c.sendline("")
+    c.expect(r"Choice \[a\]: ")
+    c.sendline("r")                       # reveal secrets, then interrupt
+    c.expect(r"Choice \[a\]: ")
+    c.sendintr()
+    c.expect(pexpect.EOF)
+    assert_nothing_leaks(log.getvalue())
+
+
+def test_cli_pages_long_items_on_small_terminal(dbs):
+    pexpect = pytest.importorskip("pexpect")
+    c = pexpect.spawn(sys.executable, [str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx"),
+                                       "--no-color"], encoding="utf-8", timeout=30, dimensions=(15, 100))
+    c.expect("Password for A")
+    c.sendline("passA")
+    c.expect("Password for B")
+    c.sendline("passB")
+    c.expect("Press Enter")
+    c.sendline("")
+    c.expect(r"page 1/\d+, Enter for more")
+    c.sendline("")
+    c.expect(r"Choice \[a\]: ")
+    c.sendline("q")
+    c.expect(r"\[y/N\]: ")
+    c.sendline("y")
+    c.expect("Nothing was written")
+    c.expect(pexpect.EOF)
+
+
+def test_cli_refuses_without_terminal(dbs):
+    r = subprocess.run([sys.executable, str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx")],
+                       input="passA\npassB\n", capture_output=True, text=True)
+    assert r.returncode != 0
+    assert "interactive terminal" in r.stderr
+
+
+SENSITIVE = ["GitHub", "Amazon", "Netflix", "Bank", "gh-B-new", "bank-B-newest", "octo", "Prime"]
+
+
+def assert_nothing_leaks(output: str):
+    """All database content must be drawn on the private screen only, never before entering or after leaving it."""
+    assert output.count(kpmerge.Screen.ENTER) == 1
+    assert output.count(kpmerge.Screen.LEAVE) == 1
+    before, rest = output.split(kpmerge.Screen.ENTER)
+    inside, after = rest.split(kpmerge.Screen.LEAVE)
+    assert "Bank" in inside or "Mail" in inside      # sanity: content was shown privately
+    for word in SENSITIVE:
+        assert word not in before and word not in after, word
 
 
 def _xc(*args, stdin="pw\n"):

@@ -18,6 +18,7 @@ stored in the entry's history, and the histories of both sides are merged.
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import copy
 import difflib
@@ -26,7 +27,9 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import sys
+import traceback
 import uuid as uuidlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -821,6 +824,46 @@ class Merger:
 
 # ----------------------------------------------------------------------------- terminal UI
 
+class Screen:
+    """Private terminal screen (the alternate screen buffer, like less/vim use).
+
+    Everything drawn while it is active never enters the terminal's scrollback and is wiped when
+    the program ends - normally, on Ctrl-C, on errors and on SIGTERM/SIGHUP.
+    """
+    ENTER = "\033[?1049h\033[H\033[2J"
+    CLEAR = "\033[H\033[2J\033[3J"
+    LEAVE = "\033[H\033[2J\033[3J\033[?1049l"
+
+    def __init__(self, stream=None):
+        self.stream = stream or sys.stdout
+        self.active = False
+
+    def _write(self, text):
+        self.stream.write(text)
+        self.stream.flush()
+
+    def enter(self):
+        if self.active:
+            return
+        self._write(self.ENTER)
+        self.active = True
+        atexit.register(self.leave)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, self._on_signal)
+
+    def _on_signal(self, signum, frame):
+        raise SystemExit(128 + signum)
+
+    def clear(self):
+        if self.active:
+            self._write(self.CLEAR)
+
+    def leave(self):
+        if self.active:
+            self.active = False
+            self._write(self.LEAVE)
+
+
 class Style:
     def __init__(self, enabled):
         self.enabled = enabled
@@ -844,21 +887,60 @@ class UI:
         "group_only_b": "Group exists only in B",
     }
 
-    def __init__(self, merger: Merger, color: bool):
+    def __init__(self, merger: Merger | None, color: bool, screen: Screen | None = None):
         self.m = merger
-        self.A, self.B = merger.A, merger.B
+        if merger is not None:
+            self.A, self.B = merger.A, merger.B
         self.s = Style(color)
+        self.screen = screen or Screen()
         self.reveal = False
         self.auto_rest = False
+        self.buf: list[str] = []
+        self.flash = ""
 
     def out(self, text=""):
-        print(text)
+        """Buffer output; it is drawn on a cleared private screen by the next ask()/render()."""
+        self.buf.extend(str(text).split("\n"))
 
-    def ask(self, prompt):
+    def render(self):
+        """Clear the screen and draw the buffer, paging if it does not fit the terminal."""
+        if not self.buf and not self.flash:
+            return
+        lines = ([self.s(self.flash, "red", "b")] if self.flash else []) + self.buf
+        self.buf, self.flash = [], ""
+        try:  # ask the terminal itself (LINES/COLUMNS env vars may be stale)
+            size = os.get_terminal_size(sys.stdout.fileno())
+        except OSError:
+            size = shutil.get_terminal_size((100, 40))
+        avail = max(5, size.lines - 4)
+
+        def rows(line):
+            return max(1, -(-len(ANSI_RE.sub("", line)) // max(1, size.columns)))
+        pages, cur, used = [], [], 0
+        for line in lines:
+            r = rows(line)
+            if cur and used + r > avail:
+                pages.append(cur)
+                cur, used = [], 0
+            cur.append(line)
+            used += r
+        pages.append(cur)
+        for n, page in enumerate(pages):
+            self.screen.clear()
+            sys.stdout.write("\n".join(page) + "\n")
+            sys.stdout.flush()
+            if n < len(pages) - 1:
+                self._input(self.s(f"  -- page {n + 1}/{len(pages)}, Enter for more --", "dim"))
+
+    def _input(self, prompt):
         try:
-            return input(prompt).strip()
+            return input(prompt)
         except EOFError:
             raise KeyboardInterrupt
+
+    def ask(self, prompt):
+        self.render()
+        return self._input(prompt).strip()
 
     # ---------------- value rendering
     def val(self, v, secret, color=None):
@@ -1003,7 +1085,7 @@ class UI:
                     return "next"
                 continue
             if ans not in it.options:
-                self.out(s(f"  Unknown choice '{ans}'.", "red"))
+                self.flash = f"  Unknown choice '{ans}'."
                 continue
             if ans == "f":
                 if self.pick_fields(it):
@@ -1018,8 +1100,10 @@ class UI:
     def pick_fields(self, it: Item) -> bool:
         s = self.s
         choices = {}
-        self.out(s("  Pick a side per field ([a]/[b], Enter = suggestion, [c] cancel):", "b"))
-        for f in it.fields:
+        for n, f in enumerate(it.fields, 1):
+            self.out(s(f"  Pick a side per field ({n}/{len(it.fields)}) — [a]/[b], Enter = suggestion, "
+                       f"[c] cancel", "b"))
+            self.out()
             self.print_field_diff(f)
             while True:
                 ans = self.ask(f"    {field_label(f.name)} [{f.suggest}]: ").lower() or f.suggest
@@ -1112,11 +1196,13 @@ def open_db(path: Path, label: str, keyfile, max_tries=3) -> tuple[PyKeePass, st
             return PyKeePass(str(path), password=pw or None, keyfile=keyfile), pw
         except CredentialsError:
             print(f"  Wrong password/keyfile for {path} ({max_tries - attempt - 1} attempts left)")
-    sys.exit(f"Could not open {path}")
+    raise KeyboardInterrupt
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Interactively merge two out-of-sync KeePass 2 databases.")
+    p = argparse.ArgumentParser(
+        description="Interactively merge two out-of-sync KeePass 2 databases. Runs on a private terminal "
+                    "screen: nothing from the databases is left in the terminal scrollback.")
     p.add_argument("a", type=Path, help="database A (e.g. computer copy) - used as base for format/settings")
     p.add_argument("b", type=Path, help="database B (e.g. phone copy)")
     p.add_argument("-o", "--output", type=Path, help="merged output file (default: <A>_merged.kdbx)")
@@ -1130,87 +1216,121 @@ def main(argv=None):
     for f in (args.a, args.b):
         if not f.is_file():
             sys.exit(f"File not found: {f}")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("kpmerge must run in an interactive terminal (redirected input/output could record "
+                 "database contents).")
+
+    screen = Screen()
+    screen.enter()
+    try:
+        result = run_session(args, screen)
+    except KeyboardInterrupt:
+        result = None
+    except SystemExit:
+        screen.leave()
+        print("Interrupted. Nothing was written.")
+        raise
+    except Exception as e:  # show details only on the private screen
+        traceback.print_exc()
+        try:
+            input("\nAn error occurred (details above, they will be cleared). Press Enter to exit... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        screen.leave()
+        print(f"Error: {type(e).__name__} (details were only shown on the private screen). "
+              f"The input files were not modified.")
+        return 2
+    screen.leave()
+    if result is None:
+        print("Aborted. Nothing was written.")
+        return 1
+    print(result)
+    return 0
+
+
+def run_session(args, screen: Screen) -> str | None:
+    """Interactive part, runs entirely on the private screen. Returns a content-free status line."""
     label_a = args.label_a or args.a.stem
     label_b = args.label_b or args.b.stem
     if label_a == label_b:
         label_a, label_b = f"{label_a} (1)", f"{label_b} (2)"
     out_path = args.output or args.a.with_name(f"{args.a.stem}_merged.kdbx")
+    color = not args.no_color and "NO_COLOR" not in os.environ
 
+    print("kpmerge — running on a private screen; it is cleared when the program ends.\n")
     kp_a, pw_a = open_db(args.a, f"A [{label_a}]", args.keyfile_a)
     kp_b, pw_b = open_db(args.b, f"B [{label_b}]", args.keyfile_b)
     A, B = Db(kp_a, label_a, args.a), Db(kp_b, label_b, args.b)
     merger = Merger(A, B)
     merger.plan()
-    color = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
-    ui = UI(merger, color)
+    ui = UI(merger, color, screen)
     s = ui.s
-    print(f"\nA: {args.a}  ({len(A.entries)} entries, {len(A.groups)} groups, KDBX {kp_a.version[0]}.{kp_a.version[1]})")
-    print(f"B: {args.b}  ({len(B.entries)} entries, {len(B.groups)} groups, KDBX {kp_b.version[0]}.{kp_b.version[1]})")
-    print(f"{merger.auto_identical} entries are identical. {len(merger.items)} difference(s) need a decision.")
-    try:
-        if merger.items:
-            ui.ask("Press Enter to start... ")
-        ui.run()
+    ui.out(f"A: {args.a}  ({len(A.entries)} entries, {len(A.groups)} groups, KDBX {kp_a.version[0]}.{kp_a.version[1]})")
+    ui.out(f"B: {args.b}  ({len(B.entries)} entries, {len(B.groups)} groups, KDBX {kp_b.version[0]}.{kp_b.version[1]})")
+    ui.out(f"{merger.auto_identical} entries are identical. {len(merger.items)} difference(s) need a decision.")
+    ui.out()
+    ui.ask("Press Enter to start... ")
+    ui.run()
+    while True:
+        ui.summary()
+        ui.out()
+        ui.out("  [w] write merged database   [e N] revisit item N   [q] quit without saving")
+        ans = ui.ask("  Choice: ").lower()
+        if ans == "q":
+            if ui.ask("  Really quit without saving? [y/N]: ").lower() == "y":
+                return None
+        elif ans.startswith("e"):
+            try:
+                n = int(ans[1:].strip())
+                it = merger.items[n - 1]
+            except (ValueError, IndexError):
+                ui.flash = "  Usage: e <item number>"
+                continue
+            ui.auto_rest = False
+            ui.prompt_item(it, n, len(merger.items))
+        elif ans == "w":
+            break
+
+    # credentials of output
+    ui.out("  Credentials for the merged file: [a] same as A (default)  [b] same as B  [n] new password")
+    ans = ui.ask("  Choice [a]: ").lower() or "a"
+    if ans == "b":
+        kp_a.password, kp_a.keyfile = (pw_b or None), (str(args.keyfile_b) if args.keyfile_b else None)
+    elif ans == "n":
         while True:
-            ui.summary()
-            ans = ui.ask(f"\n  [w] write merged database   [e N] revisit item N   [q] quit without saving\n"
-                         f"  Choice: ").lower()
-            if ans == "q":
-                if ui.ask("  Really quit without saving? [y/N]: ").lower() == "y":
-                    raise KeyboardInterrupt
-            elif ans.startswith("e"):
-                try:
-                    n = int(ans[1:].strip())
-                    it = merger.items[n - 1]
-                except (ValueError, IndexError):
-                    print("  Usage: e <item number>")
-                    continue
-                ui.auto_rest = False
-                ui.prompt_item(it, n, len(merger.items))
-            elif ans == "w":
+            p1 = getpass.getpass("  New password: ")
+            if p1 and p1 == getpass.getpass("  Repeat new password: "):
                 break
+            print("  Passwords empty or not matching, try again.")
+        kp_a.password, kp_a.keyfile = p1, None
 
-        # credentials of output
-        ans = ui.ask(f"\n  Credentials for the merged file: [a] same as A (default)  [b] same as B  "
-                     f"[n] new password\n  Choice [a]: ").lower() or "a"
-        if ans == "b":
-            kp_a.password, kp_a.keyfile = (pw_b or None), (str(args.keyfile_b) if args.keyfile_b else None)
-        elif ans == "n":
-            while True:
-                p1 = getpass.getpass("  New password: ")
-                if p1 and p1 == getpass.getpass("  Repeat new password: "):
-                    break
-                print("  Passwords empty or not matching, try again.")
-            kp_a.password, kp_a.keyfile = p1, None
-
-        ans = ui.ask(f"  Output file [{out_path}]: ")
-        if ans:
-            out_path = Path(ans).expanduser()
-        if out_path.resolve() in (args.a.resolve(), args.b.resolve()):
-            if ui.ask(f"  {out_path} is one of the INPUT files. Overwrite it (a .bak copy is made)? "
-                      f"Type 'yes': ") != "yes":
-                raise KeyboardInterrupt
-            shutil.copy2(out_path, out_path.with_suffix(out_path.suffix + ".bak"))
-        elif out_path.exists():
-            if ui.ask(f"  {out_path} exists. Overwrite? [y/N]: ").lower() != "y":
-                raise KeyboardInterrupt
-    except KeyboardInterrupt:
-        print("\nAborted. Nothing was written.")
-        return 1
+    ans = ui.ask(f"  Output file [{out_path}]: ")
+    if ans:
+        out_path = Path(ans).expanduser()
+    overwrite_input = out_path.resolve() in (args.a.resolve(), args.b.resolve())
+    if overwrite_input:
+        if ui.ask(f"  {out_path} is one of the INPUT files. Overwrite it (a .bak copy is made)? "
+                  f"Type 'yes': ") != "yes":
+            return None
+        shutil.copy2(out_path, out_path.with_suffix(out_path.suffix + ".bak"))
+    elif out_path.exists():
+        if ui.ask(f"  {out_path} exists. Overwrite? [y/N]: ").lower() != "y":
+            return None
 
     merger.apply()
     save_db(kp_a, out_path)
     # verify by re-opening
     chk = PyKeePass(str(out_path), password=kp_a.password, keyfile=kp_a.keyfile)
     n_e = len([e for e in chk.entries if not e.is_a_history_entry])
-    print()
+    n_g = len(chk.groups)
     for line in merger.log:
-        print(f"  • {line}")
-    print(s(f"\n  Saved {out_path}  — verified: re-opened with {n_e} entries in {len(chk.groups)} groups.",
-            "green", "b"))
-    print("  The input files were not modified." if out_path.resolve() not in (args.a.resolve(), args.b.resolve())
-          else "  A backup of the overwritten input was made (.bak).")
-    return 0
+        ui.out(f"  • {line}")
+    ui.out(s(f"\n  Saved {out_path}  — verified: re-opened with {n_e} entries in {n_g} groups.", "green", "b"))
+    ui.out()
+    ui.ask("  Press Enter to exit (this screen will be cleared)... ")
+    note = "a .bak copy of the overwritten input was made" if overwrite_input else "input files not modified"
+    return (f"Merged database written to {out_path} ({n_e} entries, {n_g} groups, "
+            f"{len(merger.items)} decisions applied; {note}).")
 
 
 if __name__ == "__main__":
