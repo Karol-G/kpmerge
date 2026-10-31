@@ -1,0 +1,52 @@
+# kpmerge — interactive KeePass 2 database merge
+
+Merges two copies of the same `.kdbx` database that went out of sync (e.g. computer and phone).
+The only dependency is `pykeepass`.
+
+```bash
+conda activate nnunetv2      # pip install pykeepass   (pexpect + pytest for the tests)
+python kpmerge.py computer.kdbx phone.kdbx --label-a computer --label-b phone [-o merged.kdbx]
+```
+
+Options: `--keyfile-a/--keyfile-b` for key files, `--no-color`. Passwords are asked via a
+hidden prompt (`getpass`): they are not echoed and do not end up in the shell history.
+
+## How it works
+
+* Entries and groups are matched by their KeePass UUID (identical in both copies).
+* Every difference is shown one by one, with the differing fields, the creation, modification
+  and location-change times of both sides, and a suggestion. Press Enter to take the suggestion.
+  * **Entry differs:** `a` keep A / `b` take B / `m` merge per field as suggested / `f` pick field
+    by field / `k` keep both (B is added as `Title [label-B]`).
+  * **Only in A / only in B:** keep/delete or add/skip. If the other side recorded a deletion
+    (KeePass `DeletedObjects`), the suggestion follows whichever happened last: the deletion or the
+    last modification.
+  * **Possible duplicate:** entries created separately on both sides with the same title and
+    username. You can keep both, only A's, or only B's.
+  * **Groups:** renamed or moved groups, and groups that exist on one side only.
+  * `r` reveals or hides passwords and protected fields, `u` goes back, `!` accepts all remaining
+    suggestions, `q` aborts.
+* **Suggestions** use a three-way comparison. The newest entry version present in *both*
+  histories is taken as the common ancestor. A field changed on one side only comes from that
+  side. A field changed on both sides comes from the side modified more recently. A move (for
+  example to the recycle bin) follows the side with the newer location-change time.
+* **Nothing is lost:** the entry version that is not taken goes into the entry's history, and the
+  histories of both sides are merged.
+* At the end you get a summary of all decisions (`e N` revisits item N). Then you pick the
+  credentials for the output (A's, B's or a new password) and the file is written. The default
+  output is `<A>_merged.kdbx`. The inputs are never modified unless you explicitly choose one as
+  the output, in which case a `.bak` copy is made first. The output is then re-opened to verify it.
+* A is the base: file format (KDBX 3.1 or 4), encryption settings and database metadata come from A.
+
+Afterwards, copy the merged file to both devices so they share the same state again.
+
+## Tests
+
+```bash
+python tests/make_test_dbs.py testdata   # A.kdbx (pw passA), B.kdbx (pw passB) with many conflict types
+python -m pytest -q tests
+```
+
+The tests cover every conflict type, the applied results (including history preservation and
+attachments), the full CLI driven through a pseudo-terminal, and that `keepassxc-cli` can read the
+merged output, including for KDBX 3.1 databases created by KeePassXC.

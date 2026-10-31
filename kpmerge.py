@@ -1,0 +1,1217 @@
+#!/usr/bin/env python3
+"""kpmerge - interactively merge two out-of-sync KeePass 2 (.kdbx) databases.
+
+Usage:
+    python kpmerge.py A.kdbx B.kdbx [-o merged.kdbx] [--label-a computer --label-b phone]
+
+Both databases are opened read-only (they are never written to unless you explicitly
+choose one of them as output path). Entries and groups are matched by their KeePass
+UUID, which is identical in both files because they are copies of the same database.
+
+Every difference is shown with the relevant field diffs and timestamps, together with a
+suggestion. Suggestions use a three-way comparison: the most recent entry version that
+exists in *both* histories is the common ancestor, so a field changed on only one side is
+taken from that side; a field changed on both sides is taken from the more recently
+modified side. Nothing is lost: when one version of an entry wins, the other version is
+stored in the entry's history, and the histories of both sides are merged.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import difflib
+import getpass
+import hashlib
+import os
+import re
+import shutil
+import sys
+import uuid as uuidlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from lxml import etree
+from pykeepass import PyKeePass
+from pykeepass.exceptions import CredentialsError
+
+TIME_TAGS = {"CreationTime", "LastModificationTime", "LastAccessTime", "ExpiryTime",
+             "LocationChanged", "DeletionTime"}
+STD_STRINGS = ["Title", "UserName", "Password", "URL", "Notes"]
+SIMPLE_FIELD_TAGS = {  # display name -> XML child tags copied as a unit
+    "Tags": ["Tags"],
+    "Icon": ["IconID", "CustomIconUUID"],
+    "Foreground color": ["ForegroundColor"],
+    "Background color": ["BackgroundColor"],
+    "Override URL": ["OverrideURL"],
+    "Auto-Type": ["AutoType"],
+    "Name": ["Name"],
+    "Group notes": ["Notes"],
+}
+LOCATION = "Location"
+
+
+# ----------------------------------------------------------------------------- helpers
+
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def pad(text: str, width: int) -> str:
+    """Left-justify text to a visible width (ignoring ANSI color codes)."""
+    return text + " " * max(0, width - len(ANSI_RE.sub("", text)))
+
+
+def uid(el) -> bytes:
+    return base64.b64decode(el.findtext("UUID") or "")
+
+
+def uid_str(u: bytes) -> str:
+    try:
+        return str(uuidlib.UUID(bytes=u))
+    except ValueError:
+        return u.hex()
+
+
+def new_uuid_text() -> str:
+    return base64.b64encode(uuidlib.uuid4().bytes).decode()
+
+
+def fmt_time(dt: datetime | None) -> str:
+    if dt is None:
+        return "-"
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def field_label(name: str) -> str:
+    if name.startswith("str:"):
+        key = name[4:]
+        return key if key in STD_STRINGS else f'Custom field "{key}"'
+    if name == "Group notes":
+        return "Notes"
+    return name
+
+
+def field_sort_key(name: str):
+    if name.startswith("str:"):
+        k = name[4:]
+        return (0, STD_STRINGS.index(k)) if k in STD_STRINGS else (1, k.lower())
+    order = ["Name", "Group notes", "Tags", "Attachments", "Icon", "Expires", "Foreground color",
+             "Background color", "Override URL", "Auto-Type", LOCATION]
+    return (2, order.index(name) if name in order else 99)
+
+
+def insert_child(parent, child):
+    """Insert a field element before History/Entry/Group children (KeePass element order)."""
+    for i, c in enumerate(parent):
+        if c.tag in ("History", "Entry", "Group"):
+            parent.insert(i, child)
+            return
+    parent.append(child)
+
+
+# ----------------------------------------------------------------------------- database wrapper
+
+class Db:
+    def __init__(self, kp: PyKeePass, label: str, path: Path):
+        self.kp = kp
+        self.label = label
+        self.path = Path(path)
+        self.xml = kp.tree.getroot()
+        self.refresh()
+
+    def refresh(self):
+        self.bins = self.kp.binaries
+        self.root_group = self.xml.find("Root/Group")
+        self.groups = {uid(g): g for g in self.root_group.iter("Group")}
+        self.entries = {}
+        for g in self.groups.values():
+            for e in g.findall("Entry"):
+                self.entries[uid(e)] = e
+        self.deleted = {}
+        for d in self.xml.findall("Root/DeletedObjects/DeletedObject"):
+            self.deleted[uid(d)] = self.decode_time(d.findtext("DeletionTime"))
+
+    def decode_time(self, text):
+        if not text:
+            return None
+        try:
+            return self.kp._decode_time(text)
+        except Exception:
+            return None
+
+    def encode_time(self, dt: datetime) -> str:
+        return self.kp._encode_time(dt)
+
+    def time(self, el, tag):
+        return self.decode_time(el.findtext(f"Times/{tag}"))
+
+    def mtime(self, el):
+        return self.time(el, "LastModificationTime")
+
+    def path_of_group(self, g) -> str:
+        names = []
+        while g is not None and g.tag == "Group" and g is not self.root_group:
+            names.append(g.findtext("Name") or "?")
+            g = g.getparent()
+        return "/".join(reversed(names)) if names else "(root)"
+
+    def location(self, el) -> str:
+        return self.path_of_group(el.getparent())
+
+    def title(self, el) -> str:
+        if el.tag == "Group":
+            return el.findtext("Name") or "(unnamed group)"
+        for s in el.findall("String"):
+            if s.findtext("Key") == "Title":
+                return s.findtext("Value") or "(no title)"
+        return "(no title)"
+
+    def string(self, el, key) -> str:
+        for s in el.findall("String"):
+            if s.findtext("Key") == key:
+                return s.findtext("Value") or ""
+        return ""
+
+    def binary_data(self, value_el) -> bytes:
+        ref = value_el.get("Ref")
+        if ref is not None:
+            return self.bins[int(ref)]
+        return base64.b64decode(value_el.text or "")
+
+    def history(self, el):
+        h = el.find("History")
+        return list(h.findall("Entry")) if h is not None else []
+
+    def is_recycle_bin(self, g) -> bool:
+        rb = self.xml.findtext("Meta/RecycleBinUUID")
+        return bool(rb) and g is not None and g.findtext("UUID") == rb
+
+    def snapshot(self, el) -> tuple[dict, set]:
+        """Comparable/displayable field values (without location) + set of secret field names."""
+        d, secret = {}, set()
+        if el.tag == "Entry":
+            for s in el.findall("String"):
+                k = s.findtext("Key")
+                v = s.find("Value")
+                text = (v.text if v is not None else None) or ""
+                if text:
+                    d["str:" + k] = text
+                if k == "Password" or (v is not None and v.get("Protected") == "True"):
+                    secret.add("str:" + k)
+            tags = sorted(t.strip() for t in re.split(r"[;,]", el.findtext("Tags") or "") if t.strip())
+            if tags:
+                d["Tags"] = ", ".join(tags)
+            att = []
+            for b in el.findall("Binary"):
+                v = b.find("Value")
+                data = self.binary_data(v) if v is not None else b""
+                att.append(f"{b.findtext('Key')} ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})")
+            if att:
+                d["Attachments"] = "\n".join(sorted(att))
+            if el.findtext("Times/Expires") == "True":
+                d["Expires"] = fmt_time(self.time(el, "ExpiryTime"))
+            for tag, name in [("ForegroundColor", "Foreground color"), ("BackgroundColor", "Background color"),
+                              ("OverrideURL", "Override URL")]:
+                if el.findtext(tag):
+                    d[name] = el.findtext(tag)
+            at = el.find("AutoType")
+            if at is not None:
+                parts = []
+                if at.findtext("Enabled") == "False":
+                    parts.append("disabled")
+                if at.findtext("DefaultSequence"):
+                    parts.append(f"sequence: {at.findtext('DefaultSequence')}")
+                for a in at.findall("Association"):
+                    if not (a.findtext("Window") or a.findtext("KeystrokeSequence")):
+                        continue
+                    parts.append(f"window '{a.findtext('Window')}' -> {a.findtext('KeystrokeSequence')}")
+                if parts:
+                    d["Auto-Type"] = "\n".join(parts)
+        else:
+            d["Name"] = el.findtext("Name") or ""
+            if el.findtext("Notes"):
+                d["Group notes"] = el.findtext("Notes")
+        icon = el.findtext("IconID") or "0"
+        cu = el.findtext("CustomIconUUID")
+        d["Icon"] = f"#{icon}" + (f" + custom icon {self.custom_icon_hash(cu)}" if cu else "")
+        return d, secret
+
+    def custom_icon_hash(self, text) -> str:
+        for i in self.xml.findall("Meta/CustomIcons/Icon"):
+            if i.findtext("UUID") == text:
+                return hashlib.sha256((i.findtext("Data") or "").encode()).hexdigest()[:10]
+        return "?"
+
+    def versions(self, el):
+        """All (mtime, snapshot) versions of an entry: history items + current."""
+        return [(self.mtime(v), self.snapshot(v)[0]) for v in self.history(el) + [el]]
+
+
+# ----------------------------------------------------------------------------- plan model
+
+@dataclass
+class FieldDiff:
+    name: str
+    a: str | None
+    b: str | None
+    base: str | None
+    has_base: bool
+    suggest: str  # 'a' | 'b'
+    reason: str
+    secret: bool
+
+
+@dataclass
+class Item:
+    kind: str           # entry_both, entry_only_a, entry_only_b, entry_dup, group_both, group_only_a, group_only_b
+    a: object = None    # element in A (== output tree)
+    b: object = None    # element in B
+    options: dict = field(default_factory=dict)   # key -> description
+    suggestion: str = ""
+    reason: str = ""
+    fields: list = field(default_factory=list)    # FieldDiff
+    base_time: datetime | None = None
+    decision: str | None = None
+    field_choices: dict = field(default_factory=dict)  # field name -> 'a'|'b' (merge / custom)
+    note: str = ""
+
+    @property
+    def is_group(self):
+        return self.kind.startswith("group")
+
+
+# ----------------------------------------------------------------------------- merge engine
+
+class Merger:
+    def __init__(self, a: Db, b: Db):
+        self.A, self.B = a, b
+        self.items: list[Item] = []
+        self.auto_identical = 0
+        self.auto_history: list[tuple] = []   # (a_el, b_el) entries with equal content but differing history
+        self.log: list[str] = []
+        self._bin_index = None
+        self.new_deletions: dict[bytes, datetime] = {}
+
+    # ---------------- planning
+    def plan(self):
+        A, B = self.A, self.B
+        # groups
+        for u, bg in B.groups.items():
+            if bg is B.root_group:
+                continue
+            if u in A.groups:
+                ag = A.groups[u]
+                diffs = self._field_diffs(ag, bg, use_history=False)
+                if diffs:
+                    self.items.append(self._both_item("group_both", ag, bg, diffs, None))
+            else:
+                self.items.append(self._only_item("group_only_b", None, bg))
+        for u, ag in A.groups.items():
+            if ag is not A.root_group and u not in B.groups:
+                self.items.append(self._only_item("group_only_a", ag, None))
+
+        # entries
+        only_a, only_b, entry_items = [], [], []
+        for u, ae in A.entries.items():
+            if u in B.entries:
+                be = B.entries[u]
+                base_t, base = self._common_ancestor(ae, be)
+                diffs = self._field_diffs(ae, be, use_history=True, base=base, has_base=base_t is not None)
+                if diffs:
+                    entry_items.append(self._both_item("entry_both", ae, be, diffs, base_t))
+                else:
+                    self.auto_identical += 1
+                    if self._history_keys(A, ae) != self._history_keys(B, be) or A.mtime(ae) != B.mtime(be):
+                        self.auto_history.append((ae, be))
+            else:
+                only_a.append(ae)
+        only_b = [be for u, be in B.entries.items() if u not in A.entries]
+
+        # entries created independently on both sides with same title + username
+        def dkey(db, e):
+            t = db.string(e, "Title").strip().lower()
+            return (t, db.string(e, "UserName").strip().lower()) if t else None
+        b_by_key = {}
+        for be in only_b:
+            b_by_key.setdefault(dkey(B, be), []).append(be)
+        paired_b = set()
+        for ae in only_a:
+            k = dkey(A, ae)
+            cands = [be for be in b_by_key.get(k, []) if id(be) not in paired_b] if k else []
+            if cands and uid(ae) not in B.deleted and uid(cands[0]) not in A.deleted:
+                be = cands[0]
+                paired_b.add(id(be))
+                entry_items.append(self._dup_item(ae, be))
+            else:
+                entry_items.append(self._only_item("entry_only_a", ae, None))
+        for be in only_b:
+            if id(be) not in paired_b:
+                entry_items.append(self._only_item("entry_only_b", None, be))
+
+        def sort_key(it):
+            db, el = (A, it.a) if it.a is not None else (B, it.b)
+            return (db.location(el).lower(), db.title(el).lower())
+        entry_items.sort(key=sort_key)
+        self.items.extend(entry_items)
+        return self.items
+
+    def _history_keys(self, db, el):
+        return sorted((str(t), tuple(sorted(s.items()))) for t, s in db.versions(el))
+
+    def _common_ancestor(self, ae, be):
+        bvers = self.B.versions(be)
+        best = (None, None)
+        for t, snap in self.A.versions(ae):
+            if t is None:
+                continue
+            if any(bt == t and bs == snap for bt, bs in bvers):
+                if best[0] is None or t > best[0]:
+                    best = (t, snap)
+        return best
+
+    def _newer(self, ta, tb) -> str:
+        if ta is None and tb is None:
+            return "a"
+        if ta is None:
+            return "b"
+        if tb is None:
+            return "a"
+        return "b" if tb > ta else "a"
+
+    def _field_diffs(self, ael, bel, use_history, base=None, has_base=False):
+        A, B = self.A, self.B
+        sa, seca = A.snapshot(ael)
+        sb, secb = B.snapshot(bel)
+        ta, tb = A.mtime(ael), B.mtime(bel)
+        newer = self._newer(ta, tb)
+        side_name = {"a": f"A ({A.label})", "b": f"B ({B.label})"}
+        diffs = []
+        for name in sorted(set(sa) | set(sb), key=field_sort_key):
+            va, vb = sa.get(name), sb.get(name)
+            if va == vb:
+                continue
+            vbase = base.get(name) if base is not None else None
+            if has_base and va == vbase:
+                sug, why = "b", f"only {side_name['b']} changed it since the common version"
+            elif has_base and vb == vbase:
+                sug, why = "a", f"only {side_name['a']} changed it since the common version"
+            elif has_base:
+                sug, why = newer, f"changed on both sides; {side_name[newer]} was modified more recently"
+            else:
+                sug, why = newer, f"{side_name[newer]} was modified more recently"
+                if ta == tb:
+                    why = "same modification time; defaulting to A"
+            diffs.append(FieldDiff(name, va, vb, vbase, has_base, sug, why, name in seca | secb))
+        # location (parent group)
+        pa, pb = ael.getparent(), bel.getparent()
+        if uid(pa) != uid(pb):
+            la, lb = A.time(ael, "LocationChanged"), B.time(bel, "LocationChanged")
+            sug = self._newer(la, lb) if (la or lb) and la != lb else newer
+            why = f"{side_name[sug]} moved it more recently" if (la or lb) and la != lb else \
+                f"{side_name[sug]} was modified more recently"
+            diffs.append(FieldDiff(LOCATION, A.location(ael), B.location(bel), None, False, sug, why, False))
+        return diffs
+
+    def _both_item(self, kind, ael, bel, diffs, base_t):
+        it = Item(kind, ael, bel, fields=diffs, base_time=base_t)
+        sides = {d.suggest for d in diffs}
+        it.field_choices = {d.name: d.suggest for d in diffs}
+        it.options = {"a": f"keep A ({self.A.label}) version", "b": f"take B ({self.B.label}) version"}
+        if len(sides) > 1:
+            it.options["m"] = "merge: take each field as suggested"
+        it.options["f"] = "pick field by field"
+        if kind == "entry_both":
+            it.options["k"] = "keep both (B's version is added as a separate entry)"
+        if len(sides) == 1:
+            s = sides.pop()
+            it.suggestion = s
+            it.reason = f"every differing field favours {'A' if s == 'a' else 'B'}"
+        else:
+            it.suggestion = "m"
+            it.reason = "the fields favour different sides"
+        if kind == "entry_both":
+            it.note = ("The version that is not taken is kept in the entry history; "
+                       "histories of both sides are merged.")
+        return it
+
+    def _only_item(self, kind, ael, bel):
+        A, B = self.A, self.B
+        it = Item(kind, ael, bel)
+        what = "group" if kind.startswith("group") else "entry"
+        if kind.endswith("only_a"):
+            u, t = uid(ael), A.mtime(ael)
+            it.options = {"k": f"keep the {what}", "d": f"delete the {what}"}
+            if u in B.deleted:
+                dt = B.deleted[u]
+                if t is None or dt is None or dt >= t:
+                    it.suggestion, it.reason = "d", f"it was deleted in B on {fmt_time(dt)}, after its last change in A"
+                else:
+                    it.suggestion, it.reason = "k", f"it was deleted in B on {fmt_time(dt)}, but modified in A afterwards"
+            else:
+                it.suggestion, it.reason = "k", f"it is new in A (no trace of it in B)"
+        else:
+            u, t = uid(bel), B.mtime(bel)
+            it.options = {"i": f"add the {what} from B", "s": f"skip it (do not add)"}
+            if u in A.deleted:
+                dt = A.deleted[u]
+                if t is None or dt is None or dt >= t:
+                    it.suggestion, it.reason = "s", f"it was deleted in A on {fmt_time(dt)}, after its last change in B"
+                else:
+                    it.suggestion, it.reason = "i", f"it was deleted in A on {fmt_time(dt)}, but modified in B afterwards"
+            else:
+                it.suggestion, it.reason = "i", "it is new in B (no trace of it in A)"
+        return it
+
+    def _dup_item(self, ael, bel):
+        it = Item("entry_dup", ael, bel)
+        it.fields = self._field_diffs(ael, bel, use_history=False)
+        it.fields = [f for f in it.fields if f.name != LOCATION] + \
+            [f for f in it.fields if f.name == LOCATION]
+        it.options = {"k": "keep both entries", "a": "keep only A's entry (drop B's)",
+                      "b": "keep only B's entry (delete A's)"}
+        content = [f for f in it.fields if f.name != LOCATION]
+        if not content:
+            it.suggestion, it.reason = "a", "both entries have identical content"
+        else:
+            it.suggestion, it.reason = "k", "contents differ, so keeping both is safest"
+        return it
+
+    # ---------------- applying
+    def apply(self):
+        A = self.A
+        self._bin_index = {hashlib.sha256(d).digest(): i for i, d in enumerate(A.bins)}
+        groups_b = [it for it in self.items if it.kind == "group_only_b"]
+        groups_both = [it for it in self.items if it.kind == "group_both"]
+        groups_a = [it for it in self.items if it.kind == "group_only_a"]
+        entries = [it for it in self.items if not it.is_group]
+
+        b_order = {id(g): i for i, g in enumerate(self.B.root_group.iter("Group"))}
+        for it in sorted(groups_b, key=lambda i: b_order[id(i.b)]):
+            if it.decision == "i":
+                g = self.import_el(it.b)
+                for c in list(g):
+                    if c.tag in ("Entry", "Group"):
+                        g.remove(c)
+                parent = self._resolve_parent(it.b)
+                parent.append(g)
+                A.refresh()
+                self.log.append(f"added group '{A.path_of_group(g)}' from B")
+        for it in groups_both:
+            self._apply_both(it)
+        for it in entries:
+            self._apply_entry(it)
+        for (ae, be) in self.auto_history:
+            self._merge_history(ae, self._import_versions(be, include_current=False))
+        for it in groups_a:
+            if it.decision == "d":
+                g = it.a
+                parent = g.getparent()
+                kept = [c for c in g if c.tag in ("Entry", "Group")]
+                for c in kept:
+                    g.remove(c)
+                    parent.append(c)
+                if kept:
+                    self.log.append(f"group '{A.path_of_group(g)}' still had {len(kept)} kept item(s); "
+                                    f"moved them to '{A.path_of_group(parent)}'")
+                path = A.path_of_group(g)
+                parent.remove(g)
+                self.new_deletions[uid(g)] = self.B.deleted.get(uid(g)) or datetime.now(timezone.utc)
+                self.log.append(f"deleted group '{path}'")
+        self._fix_recycle_bin()
+        self._finalize_deleted_objects()
+        A.refresh()
+
+    def _fix_recycle_bin(self):
+        """If A has no (existing) recycle bin but B's recycle bin group was added, adopt it."""
+        A, B = self.A, self.B
+        A.refresh()
+        ra, rb = A.xml.find("Meta/RecycleBinUUID"), B.xml.findtext("Meta/RecycleBinUUID")
+        if ra is None or not rb:
+            return
+        a_ok = ra.text and base64.b64decode(ra.text) in A.groups
+        if not a_ok and base64.b64decode(rb) in A.groups:
+            ra.text = rb
+            self.log.append("adopted B's recycle bin group as recycle bin")
+
+    def _apply_entry(self, it):
+        A, B = self.A, self.B
+        if it.kind == "entry_both":
+            if it.decision == "k":
+                self._merge_history(it.a, [])
+                self._add_copy_of_b(it.b, rename=True)
+            else:
+                self._apply_both(it)
+        elif it.kind == "entry_only_a":
+            if it.decision == "d":
+                path = f"{A.location(it.a)}/{A.title(it.a)}"
+                it.a.getparent().remove(it.a)
+                self.new_deletions[uid(it.a)] = B.deleted.get(uid(it.a)) or datetime.now(timezone.utc)
+                self.log.append(f"deleted entry '{path}'")
+        elif it.kind == "entry_only_b":
+            if it.decision == "i":
+                e = self.import_el(it.b)
+                self._resolve_parent(it.b).append(e)
+                self.log.append(f"added entry '{A.location(e)}/{A.title(e)}' from B")
+        elif it.kind == "entry_dup":
+            if it.decision == "k":
+                self._add_copy_of_b(it.b, rename=False, keep_uuid=True)
+            elif it.decision == "b":
+                path = f"{A.location(it.a)}/{A.title(it.a)}"
+                parent = it.a.getparent()
+                parent.remove(it.a)
+                self.new_deletions[uid(it.a)] = datetime.now(timezone.utc)
+                e = self.import_el(it.b)
+                self._resolve_parent(it.b).append(e)
+                self.log.append(f"replaced entry '{path}' by B's separately created entry")
+
+    def _add_copy_of_b(self, bel, rename, keep_uuid=False):
+        e = self.import_el(bel)
+        if not keep_uuid:
+            nu = new_uuid_text()
+            for u in [e.find("UUID")] + [h.find("UUID") for h in e.findall("History/Entry")]:
+                if u is not None:
+                    u.text = nu
+        if rename:
+            for s in e.findall("String"):
+                if s.findtext("Key") == "Title":
+                    s.find("Value").text = f"{s.findtext('Value') or ''} [{self.B.label}]"
+        self._resolve_parent(bel).append(e)
+        self.log.append(f"added entry '{self.A.location(e)}/{self.A.title(e)}' from B as separate entry")
+
+    def _apply_both(self, it):
+        """Apply a/b/m/f decision on an element existing in both databases."""
+        A, B = self.A, self.B
+        is_entry = it.kind == "entry_both"
+        if it.decision == "a":
+            choices = {f.name: "a" for f in it.fields}
+        elif it.decision == "b":
+            choices = {f.name: "b" for f in it.fields}
+        else:
+            choices = dict(it.field_choices)
+        take_b = [n for n, s in choices.items() if s == "b"]
+        target = it.a
+        label = f"{A.location(target)}/{A.title(target)}"
+        old_a_current = self._strip_history(copy.deepcopy(it.a)) if is_entry else None
+
+        if take_b:
+            if all(s == "b" for s in choices.values()):
+                # wholesale: B's element replaces A's (keeping A's position unless location from B)
+                new = self.import_el(it.b)
+                if is_entry:
+                    h = new.find("History")
+                    if h is not None:
+                        new.remove(h)
+                else:
+                    for c in list(new):
+                        if c.tag in ("Entry", "Group"):
+                            new.remove(c)
+                    for c in [c for c in target if c.tag in ("Entry", "Group")]:
+                        target.remove(c)
+                        new.append(c)
+                parent = target.getparent()
+                hist = target.find("History") if is_entry else None
+                parent.replace(target, new)
+                if hist is not None:
+                    new.append(hist)
+                target = new
+            else:
+                for name in take_b:
+                    if name != LOCATION:
+                        self._copy_field(target, it.b, name)
+                now = datetime.now(timezone.utc)
+                for tag in ("LastModificationTime",):
+                    t = target.find(f"Times/{tag}")
+                    if t is not None:
+                        t.text = A.encode_time(now)
+            if LOCATION in take_b:
+                dest = self._resolve_parent(it.b)
+                if dest is target or self._is_descendant(dest, target):
+                    self.log.append(f"could not move '{label}' into its own subgroup; kept A's location")
+                else:
+                    target.getparent().remove(target)
+                    dest.append(target)
+                    lc_b = it.b.findtext("Times/LocationChanged")
+                    t = target.find("Times/LocationChanged")
+                    if t is not None and lc_b:
+                        t.text = A.encode_time(B.decode_time(lc_b))
+        if is_entry:
+            extra = self._import_versions(it.b, include_current=(choices and any(s == "a" for s in choices.values())) or not take_b)
+            if take_b:
+                extra.append(old_a_current)
+            self._merge_history(target, extra)
+        A.refresh()
+        it.a = target
+        if take_b:
+            self.log.append(f"updated {'entry' if is_entry else 'group'} '{label}' "
+                            f"(from B: {', '.join(field_label(n) for n in take_b)})")
+
+    def _is_descendant(self, el, ancestor):
+        p = el.getparent()
+        while p is not None:
+            if p is ancestor:
+                return True
+            p = p.getparent()
+        return False
+
+    def _strip_history(self, el):
+        h = el.find("History")
+        if h is not None:
+            el.remove(h)
+        return el
+
+    def _import_versions(self, bel, include_current):
+        out = [self.import_el(h) for h in self.B.history(bel)]
+        if include_current:
+            out.append(self._strip_history(self.import_el(bel)))
+        return out
+
+    def _merge_history(self, target, extra):
+        """Union of target's history and extra versions, dedup by (mtime, strings, binaries), sorted."""
+        A = self.A
+        h = target.find("History")
+        items = list(h.findall("Entry")) if h is not None else []
+        cur_key = self._version_key(target)
+
+        def key(e):
+            return self._version_key(e)
+        seen, merged = set(), []
+        for e in items + extra:
+            k = key(e)
+            if k in seen or k == cur_key:
+                continue
+            seen.add(k)
+            merged.append(e)
+        merged.sort(key=lambda e: A.mtime(e) or datetime.min.replace(tzinfo=timezone.utc))
+        if h is None:
+            if not merged:
+                return
+            h = etree.SubElement(target, "History")
+        for c in list(h):
+            h.remove(c)
+        tu = target.findtext("UUID")
+        for e in merged:
+            u = e.find("UUID")
+            if u is not None:
+                u.text = tu
+            h.append(e)
+
+    def _version_key(self, e):
+        A = self.A
+        strings = tuple(sorted((s.findtext("Key"), s.findtext("Value") or "") for s in e.findall("String")))
+        bins = tuple(sorted((b.findtext("Key"), (b.find("Value").get("Ref") if b.find("Value") is not None else ""))
+                            for b in e.findall("Binary")))
+        return (str(A.mtime(e)), strings, bins, e.findtext("Tags") or "")
+
+    def _copy_field(self, target, bel, name):
+        A = self.A
+        if name.startswith("str:"):
+            key = name[4:]
+            for s in target.findall("String"):
+                if s.findtext("Key") == key:
+                    target.remove(s)
+            for s in bel.findall("String"):
+                if s.findtext("Key") == key:
+                    insert_child(target, copy.deepcopy(s))
+        elif name == "Attachments":
+            for b in target.findall("Binary"):
+                target.remove(b)
+            for b in bel.findall("Binary"):
+                nb = self.import_el(b)
+                insert_child(target, nb)
+        elif name == "Expires":
+            for tag in ("Expires", "ExpiryTime"):
+                tt, bt = target.find(f"Times/{tag}"), bel.find(f"Times/{tag}")
+                if tt is not None and bt is not None:
+                    tt.text = A.encode_time(self.B.decode_time(bt.text)) if tag == "ExpiryTime" else bt.text
+        elif name in SIMPLE_FIELD_TAGS:
+            for tag in SIMPLE_FIELD_TAGS[name]:
+                for c in target.findall(tag):
+                    target.remove(c)
+                src = bel.find(tag)
+                if src is not None:
+                    insert_child(target, self.import_el(src))
+
+    def import_el(self, el):
+        """Deep copy an element from B into the A/output tree (times, binaries and icons converted)."""
+        A, B = self.A, self.B
+        c = copy.deepcopy(el)
+        if self._bin_index is None:
+            self._bin_index = {hashlib.sha256(d).digest(): i for i, d in enumerate(A.bins)}
+        for t in c.iter():
+            if t.tag in TIME_TAGS and t.text:
+                dt = B.decode_time(t.text)
+                if dt is not None:
+                    t.text = A.encode_time(dt)
+        bins = [c] if c.tag == "Binary" else list(c.iter("Binary"))
+        for b in bins:
+            v = b.find("Value")
+            if v is None:
+                continue
+            data = B.binary_data(v)
+            h = hashlib.sha256(data).digest()
+            if h not in self._bin_index:
+                self._bin_index[h] = A.kp.add_binary(data)
+            v.attrib.pop("Ref", None)
+            v.text = None
+            v.set("Ref", str(self._bin_index[h]))
+        for ci in c.iter("CustomIconUUID"):
+            self._import_icon(ci.text)
+        return c
+
+    def _import_icon(self, text):
+        if not text:
+            return
+        A, B = self.A, self.B
+        meta = A.xml.find("Meta")
+        icons = meta.find("CustomIcons")
+        if icons is None:
+            icons = etree.SubElement(meta, "CustomIcons")
+        if any(i.findtext("UUID") == text for i in icons.findall("Icon")):
+            return
+        for i in B.xml.findall("Meta/CustomIcons/Icon"):
+            if i.findtext("UUID") == text:
+                ni = copy.deepcopy(i)
+                for t in ni.iter():
+                    if t.tag in TIME_TAGS and t.text:
+                        dt = B.decode_time(t.text)
+                        if dt is not None:
+                            t.text = A.encode_time(dt)
+                icons.append(ni)
+                return
+
+    def _resolve_parent(self, bel):
+        """Group in output corresponding to B's parent of bel (or nearest existing ancestor)."""
+        A = self.A
+        A.refresh()
+        g = bel.getparent()
+        while g is not None and g.tag == "Group":
+            u = uid(g)
+            if g is self.B.root_group:
+                return A.root_group
+            if u in A.groups:
+                return A.groups[u]
+            g = g.getparent()
+        return A.root_group
+
+    def _finalize_deleted_objects(self):
+        A, B = self.A, self.B
+        A.refresh()
+        root = A.xml.find("Root")
+        do = root.find("DeletedObjects")
+        if do is None:
+            do = etree.SubElement(root, "DeletedObjects")
+        existing = {uid(d): d for d in do.findall("DeletedObject")}
+        for d in B.xml.findall("Root/DeletedObjects/DeletedObject"):
+            if uid(d) not in existing:
+                nd = self.import_el(d)
+                do.append(nd)
+                existing[uid(d)] = nd
+        for u, t in self.new_deletions.items():
+            if u not in existing:
+                nd = etree.SubElement(do, "DeletedObject")
+                etree.SubElement(nd, "UUID").text = base64.b64encode(u).decode()
+                etree.SubElement(nd, "DeletionTime").text = A.encode_time(t)
+                existing[u] = nd
+        present = set(A.groups) | set(A.entries)
+        for u, d in existing.items():
+            if u in present:
+                do.remove(d)
+
+
+# ----------------------------------------------------------------------------- terminal UI
+
+class Style:
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def __call__(self, text, *codes):
+        if not self.enabled or not codes:
+            return text
+        m = {"b": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "blue": "34",
+             "magenta": "35", "cyan": "36", "u": "4"}
+        return f"\033[{';'.join(m[c] for c in codes)}m{text}\033[0m"
+
+
+class UI:
+    KIND_TITLE = {
+        "entry_both": "Entry differs between A and B",
+        "entry_only_a": "Entry exists only in A",
+        "entry_only_b": "Entry exists only in B",
+        "entry_dup": "Possible duplicate: same title & username, created separately in A and B",
+        "group_both": "Group differs between A and B",
+        "group_only_a": "Group exists only in A",
+        "group_only_b": "Group exists only in B",
+    }
+
+    def __init__(self, merger: Merger, color: bool):
+        self.m = merger
+        self.A, self.B = merger.A, merger.B
+        self.s = Style(color)
+        self.reveal = False
+        self.auto_rest = False
+
+    def out(self, text=""):
+        print(text)
+
+    def ask(self, prompt):
+        try:
+            return input(prompt).strip()
+        except EOFError:
+            raise KeyboardInterrupt
+
+    # ---------------- value rendering
+    def val(self, v, secret, color=None):
+        s = self.s
+        if v is None or v == "":
+            return s("(empty)", "dim")
+        if secret and not self.reveal:
+            return (s("●" * min(len(v), 16), color) if color else "●" * min(len(v), 16)) + \
+                s(f"  ({len(v)} chars, 'r' reveals)", "dim")
+        lines = v.split("\n")
+        if len(lines) > 1:
+            pad = "\n" + " " * 12
+            return pad.join(s(l, color) if color else l for l in lines)
+        return s(v, color) if color else v
+
+    def side(self, x):
+        return f"A ({self.A.label})" if x == "a" else f"B ({self.B.label})"
+
+    def print_field_diff(self, f: FieldDiff, show_suggest=True):
+        s = self.s
+        head = f"  {s('●', 'yellow')} {s(field_label(f.name), 'b')}"
+        if show_suggest:
+            head += s(f"   → suggest {self.side(f.suggest)}: {f.reason}", "cyan")
+        self.out(head)
+        multi = any(v and "\n" in v for v in (f.a, f.b)) and not (f.secret and not self.reveal)
+        if f.has_base:
+            self.out(f"      {s('common:', 'dim')} {self.val(f.base, f.secret)}")
+        self.out(f"      {s('A:', 'red')}      {self.val(f.a, f.secret)}")
+        self.out(f"      {s('B:', 'green')}      {self.val(f.b, f.secret)}")
+        if multi and f.a and f.b:
+            self.out(f"      {s('line diff A → B:', 'dim')}")
+            for line in difflib.unified_diff((f.a or "").split("\n"), (f.b or "").split("\n"), lineterm="", n=1):
+                if line.startswith(("---", "+++")):
+                    continue
+                col = "red" if line.startswith("-") else "green" if line.startswith("+") else \
+                    "dim" if line.startswith("@@") else None
+                self.out("        " + (s(line, col) if col else line))
+
+    def times_table(self, it: Item):
+        A, B, s = self.A, self.B, self.s
+        rows = []
+        ta, tb = A.mtime(it.a), B.mtime(it.b)
+        mark_a = s("  ◀ newer", "yellow") if ta and tb and ta > tb else ""
+        mark_b = s("  ◀ newer", "yellow") if ta and tb and tb > ta else ""
+        rows.append(("Last modified", fmt_time(ta) + mark_a, fmt_time(tb) + mark_b))
+        rows.append(("Created", fmt_time(A.time(it.a, "CreationTime")), fmt_time(B.time(it.b, "CreationTime"))))
+        if any(f.name == LOCATION for f in it.fields) or it.kind == "entry_dup":
+            rows.append(("Location changed", fmt_time(A.time(it.a, "LocationChanged")),
+                         fmt_time(B.time(it.b, "LocationChanged"))))
+        if not it.is_group:
+            rows.append(("History versions", str(len(A.history(it.a))), str(len(B.history(it.b)))))
+        self.out("  " + pad("", 20) + pad(s("A: " + A.label, "red", "b"), 42) + s("B: " + B.label, "green", "b"))
+        for name, va, vb in rows:
+            self.out("  " + pad(s(name, "dim"), 20) + pad(va, 42) + vb)
+        if it.kind == "entry_both":
+            if it.base_time:
+                self.out("  " + pad(s("Common version", "dim"), 20) + "last version present in both histories: "
+                         + fmt_time(it.base_time))
+            else:
+                self.out("  " + pad(s("Common version", "dim"), 20) + "none found in the histories "
+                         "(suggestions fall back to modification times)")
+
+    def print_full(self, db: Db, el, color):
+        s = self.s
+        snap, secret = db.snapshot(el)
+        for name in sorted(snap, key=field_sort_key):
+            self.out("      " + pad(s(field_label(name) + ":", "b"), 22) + " " + self.val(snap[name], name in secret))
+        self.out(f"      {s('Created:', 'dim')} {fmt_time(db.time(el, 'CreationTime'))}   "
+                 f"{s('Last modified:', 'dim')} {fmt_time(db.mtime(el))}"
+                 + (f"   {s('History versions:', 'dim')} {len(db.history(el))}" if el.tag == "Entry" else ""))
+
+    def show(self, it: Item, idx: int, total: int):
+        A, B, s = self.A, self.B, self.s
+        self.out()
+        self.out(s("━" * 100, "blue"))
+        self.out(s(f" [{idx}/{total}] {self.KIND_TITLE[it.kind]}", "b", "blue"))
+        self.out(s("━" * 100, "blue"))
+        if it.kind in ("entry_both", "group_both", "entry_dup"):
+            what = "Group" if it.is_group else "Entry"
+            self.out(f"  {what}: {s(A.title(it.a), 'b')}   in A: {A.location(it.a)}   in B: {B.location(it.b)}")
+            self.out()
+            self.times_table(it)
+            self.out()
+            if it.kind == "entry_dup" and not it.fields:
+                self.out("  No content differences.")
+            else:
+                self.out(s("  Differences:", "u"))
+            for f in it.fields:
+                self.print_field_diff(f, show_suggest=it.kind != "entry_dup")
+            if it.kind == "entry_dup":
+                self.out()
+                self.out(f"  {s('A entry:', 'red', 'b')}")
+                self.print_full(A, it.a, "red")
+                self.out(f"  {s('B entry:', 'green', 'b')}")
+                self.print_full(B, it.b, "green")
+        else:
+            db, el, other = (A, it.a, B) if it.a is not None else (B, it.b, A)
+            rb = s("  (this is the recycle bin)", "magenta") if it.is_group and db.is_recycle_bin(el) else ""
+            self.out(f"  {'Group' if it.is_group else 'Entry'}: {s(db.title(el), 'b')}   "
+                     f"location: {db.location(el)}{rb}")
+            if it.is_group:
+                n_e = len(el.findall(".//Entry")) - len(el.findall(".//History/Entry"))
+                n_g = len(el.findall(".//Group"))
+                self.out(f"  contains {n_e} entries and {n_g} subgroups (in {db.label})")
+            self.print_full(db, el, None)
+            if uid(el) in other.deleted:
+                self.out(s(f"  Deleted in {'B' if other is B else 'A'} ({other.label}) on "
+                           f"{fmt_time(other.deleted[uid(el)])}", "magenta"))
+        if it.note:
+            self.out(s(f"  Note: {it.note}", "dim"))
+        self.out()
+        self.out(f"  {s('Suggestion:', 'b', 'cyan')} {s(it.options[it.suggestion], 'cyan')} — {it.reason}")
+
+    def prompt_item(self, it: Item, idx, total):
+        """Returns 'next', 'back', or raises KeyboardInterrupt for quit."""
+        s = self.s
+        if self.auto_rest:
+            it.decision = it.suggestion
+            it.field_choices = it.field_choices or {}
+            return "next"
+        while True:
+            self.show(it, idx, total)
+            opts = "  ".join(f"[{s(k, 'b')}] {v}" for k, v in it.options.items())
+            self.out("  " + opts)
+            self.out(s("  [r] reveal/hide secrets  [u] back to previous  [!] accept suggestions for ALL remaining  "
+                       "[q] quit without saving", "dim"))
+            default = it.decision or it.suggestion
+            ans = self.ask(f"  Choice [{default}]: ").lower() or default
+            if ans == "r":
+                self.reveal = not self.reveal
+                continue
+            if ans == "u":
+                return "back"
+            if ans == "q":
+                if self.ask("  Really quit without saving? [y/N]: ").lower() == "y":
+                    raise KeyboardInterrupt
+                continue
+            if ans == "!":
+                if self.ask("  Accept the suggestion for this and all remaining items? [y/N]: ").lower() == "y":
+                    self.auto_rest = True
+                    it.decision = it.suggestion
+                    return "next"
+                continue
+            if ans not in it.options:
+                self.out(s(f"  Unknown choice '{ans}'.", "red"))
+                continue
+            if ans == "f":
+                if self.pick_fields(it):
+                    it.decision = "f"
+                    return "next"
+                continue
+            if ans == "m":
+                it.field_choices = {f.name: f.suggest for f in it.fields}
+            it.decision = ans
+            return "next"
+
+    def pick_fields(self, it: Item) -> bool:
+        s = self.s
+        choices = {}
+        self.out(s("  Pick a side per field ([a]/[b], Enter = suggestion, [c] cancel):", "b"))
+        for f in it.fields:
+            self.print_field_diff(f)
+            while True:
+                ans = self.ask(f"    {field_label(f.name)} [{f.suggest}]: ").lower() or f.suggest
+                if ans == "c":
+                    return False
+                if ans in ("a", "b"):
+                    choices[f.name] = ans
+                    break
+        it.field_choices = choices
+        return True
+
+    def run(self):
+        items = self.m.items
+        i = 0
+        while i < len(items):
+            r = self.prompt_item(items[i], i + 1, len(items))
+            i = max(0, i - 1) if r == "back" else i + 1
+
+    # ---------------- summary
+    def describe(self, it: Item) -> str:
+        A, B = self.A, self.B
+        db, el = (A, it.a) if it.a is not None else (B, it.b)
+        name = f"{db.location(el)}/{db.title(el)}" if not it.is_group else db.path_of_group(el)
+        d = it.decision
+        if it.kind in ("entry_both", "group_both"):
+            if d == "a":
+                return f"= {name}: keep A's version" + ("" if it.is_group else " (B's version goes to history)")
+            if d == "b":
+                return f"~ {name}: take B's version ({', '.join(field_label(f.name) for f in it.fields)})"
+            if d == "k":
+                return f"+ {name}: keep both (B's version added as '{B.title(it.b)} [{B.label}]')"
+            ch = it.field_choices
+            fa = [field_label(n) for n, v in ch.items() if v == "a"]
+            fb = [field_label(n) for n, v in ch.items() if v == "b"]
+            return f"~ {name}: merge — from A: {', '.join(fa) or '-'}; from B: {', '.join(fb) or '-'}"
+        if it.kind == "entry_dup":
+            return {"k": f"+ {name}: keep both duplicates",
+                    "a": f"= {name}: keep A's entry, drop B's",
+                    "b": f"~ {name}: replace A's entry by B's"}[d]
+        what = "group" if it.is_group else "entry"
+        return {"k": f"= {name}: keep {what} (only in A)",
+                "d": f"- {name}: delete {what}",
+                "i": f"+ {name}: add {what} from B",
+                "s": f"= {name}: skip {what} from B"}[d]
+
+    def summary(self):
+        s = self.s
+        self.out()
+        self.out(s("═" * 100, "magenta"))
+        self.out(s(" Summary of the merge", "b", "magenta"))
+        self.out(s("═" * 100, "magenta"))
+        self.out(f"  Base (format, settings, credentials default): A = {self.A.path}")
+        if not self.m.items:
+            self.out("  No differences that need a decision.")
+        for n, it in enumerate(self.m.items, 1):
+            line = self.describe(it)
+            col = {"+": "green", "-": "red", "~": "yellow", "=": None}[line[0]]
+            sug = "" if it.decision == it.suggestion else s("  (differs from suggestion)", "magenta")
+            self.out(f"  {n:>3}. " + (s(line, col) if col else line) + sug)
+        self.out()
+        self.out(f"  Automatic: {self.m.auto_identical} entries identical in both"
+                 + (f" ({len(self.m.auto_history)} of them with differing history/timestamps: histories merged)"
+                    if self.m.auto_history else ""))
+        n_del = len(set(self.B.deleted) - set(self.A.deleted))
+        if n_del:
+            self.out(f"  Deletion records from B carried over: {n_del}")
+
+
+# ----------------------------------------------------------------------------- CLI
+
+def save_db(kp: PyKeePass, path) -> None:
+    """Save, working around pykeepass leaving a stale Meta/HeaderHash in KDBX 3.x files.
+
+    pykeepass rotates the header seeds on save but does not recompute HeaderHash, which makes
+    KeePass/KeePassXC reject the file ("Header doesn't match hash"). The element is optional,
+    so it is removed (KeePass writes a fresh one on its next save).
+    """
+    if kp.version < (4, 0):
+        meta = kp.tree.getroot().find("Meta")
+        hh = meta.find("HeaderHash") if meta is not None else None
+        if hh is not None:
+            meta.remove(hh)
+    kp.save(str(path))
+
+
+def open_db(path: Path, label: str, keyfile, max_tries=3) -> tuple[PyKeePass, str | None]:
+    for attempt in range(max_tries):
+        pw = getpass.getpass(f"Password for {label} ({path}): ")
+        try:
+            return PyKeePass(str(path), password=pw or None, keyfile=keyfile), pw
+        except CredentialsError:
+            print(f"  Wrong password/keyfile for {path} ({max_tries - attempt - 1} attempts left)")
+    sys.exit(f"Could not open {path}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Interactively merge two out-of-sync KeePass 2 databases.")
+    p.add_argument("a", type=Path, help="database A (e.g. computer copy) - used as base for format/settings")
+    p.add_argument("b", type=Path, help="database B (e.g. phone copy)")
+    p.add_argument("-o", "--output", type=Path, help="merged output file (default: <A>_merged.kdbx)")
+    p.add_argument("--keyfile-a", type=Path)
+    p.add_argument("--keyfile-b", type=Path)
+    p.add_argument("--label-a", help="short name for A shown in the UI (default: file name)")
+    p.add_argument("--label-b", help="short name for B shown in the UI (default: file name)")
+    p.add_argument("--no-color", action="store_true")
+    args = p.parse_args(argv)
+
+    for f in (args.a, args.b):
+        if not f.is_file():
+            sys.exit(f"File not found: {f}")
+    label_a = args.label_a or args.a.stem
+    label_b = args.label_b or args.b.stem
+    if label_a == label_b:
+        label_a, label_b = f"{label_a} (1)", f"{label_b} (2)"
+    out_path = args.output or args.a.with_name(f"{args.a.stem}_merged.kdbx")
+
+    kp_a, pw_a = open_db(args.a, f"A [{label_a}]", args.keyfile_a)
+    kp_b, pw_b = open_db(args.b, f"B [{label_b}]", args.keyfile_b)
+    A, B = Db(kp_a, label_a, args.a), Db(kp_b, label_b, args.b)
+    merger = Merger(A, B)
+    merger.plan()
+    color = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+    ui = UI(merger, color)
+    s = ui.s
+    print(f"\nA: {args.a}  ({len(A.entries)} entries, {len(A.groups)} groups, KDBX {kp_a.version[0]}.{kp_a.version[1]})")
+    print(f"B: {args.b}  ({len(B.entries)} entries, {len(B.groups)} groups, KDBX {kp_b.version[0]}.{kp_b.version[1]})")
+    print(f"{merger.auto_identical} entries are identical. {len(merger.items)} difference(s) need a decision.")
+    try:
+        if merger.items:
+            ui.ask("Press Enter to start... ")
+        ui.run()
+        while True:
+            ui.summary()
+            ans = ui.ask(f"\n  [w] write merged database   [e N] revisit item N   [q] quit without saving\n"
+                         f"  Choice: ").lower()
+            if ans == "q":
+                if ui.ask("  Really quit without saving? [y/N]: ").lower() == "y":
+                    raise KeyboardInterrupt
+            elif ans.startswith("e"):
+                try:
+                    n = int(ans[1:].strip())
+                    it = merger.items[n - 1]
+                except (ValueError, IndexError):
+                    print("  Usage: e <item number>")
+                    continue
+                ui.auto_rest = False
+                ui.prompt_item(it, n, len(merger.items))
+            elif ans == "w":
+                break
+
+        # credentials of output
+        ans = ui.ask(f"\n  Credentials for the merged file: [a] same as A (default)  [b] same as B  "
+                     f"[n] new password\n  Choice [a]: ").lower() or "a"
+        if ans == "b":
+            kp_a.password, kp_a.keyfile = (pw_b or None), (str(args.keyfile_b) if args.keyfile_b else None)
+        elif ans == "n":
+            while True:
+                p1 = getpass.getpass("  New password: ")
+                if p1 and p1 == getpass.getpass("  Repeat new password: "):
+                    break
+                print("  Passwords empty or not matching, try again.")
+            kp_a.password, kp_a.keyfile = p1, None
+
+        ans = ui.ask(f"  Output file [{out_path}]: ")
+        if ans:
+            out_path = Path(ans).expanduser()
+        if out_path.resolve() in (args.a.resolve(), args.b.resolve()):
+            if ui.ask(f"  {out_path} is one of the INPUT files. Overwrite it (a .bak copy is made)? "
+                      f"Type 'yes': ") != "yes":
+                raise KeyboardInterrupt
+            shutil.copy2(out_path, out_path.with_suffix(out_path.suffix + ".bak"))
+        elif out_path.exists():
+            if ui.ask(f"  {out_path} exists. Overwrite? [y/N]: ").lower() != "y":
+                raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        print("\nAborted. Nothing was written.")
+        return 1
+
+    merger.apply()
+    save_db(kp_a, out_path)
+    # verify by re-opening
+    chk = PyKeePass(str(out_path), password=kp_a.password, keyfile=kp_a.keyfile)
+    n_e = len([e for e in chk.entries if not e.is_a_history_entry])
+    print()
+    for line in merger.log:
+        print(f"  • {line}")
+    print(s(f"\n  Saved {out_path}  — verified: re-opened with {n_e} entries in {len(chk.groups)} groups.",
+            "green", "b"))
+    print("  The input files were not modified." if out_path.resolve() not in (args.a.resolve(), args.b.resolve())
+          else "  A backup of the overwritten input was made (.bak).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

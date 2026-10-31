@@ -1,0 +1,5 @@
+testdata/
+*_merged.kdbx
+*.kdbx.bak
+__pycache__/
+.pytest_cache/

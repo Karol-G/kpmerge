@@ -1,0 +1,295 @@
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from pykeepass import PyKeePass
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+import kpmerge  # noqa: E402
+import make_test_dbs as mk  # noqa: E402
+
+
+@pytest.fixture()
+def dbs(tmp_path):
+    mk.main(tmp_path)
+    return tmp_path
+
+
+def load(d, decisions=None):
+    A = kpmerge.Db(PyKeePass(str(d / "A.kdbx"), password="passA"), "computer", d / "A.kdbx")
+    B = kpmerge.Db(PyKeePass(str(d / "B.kdbx"), password="passB"), "phone", d / "B.kdbx")
+    m = kpmerge.Merger(A, B)
+    m.plan()
+    for it in m.items:
+        db, el = (A, it.a) if it.a is not None else (B, it.b)
+        it.decision = (decisions or {}).get(db.title(el), it.suggestion)
+    return m
+
+
+def merge(d, decisions=None, field_choices=None):
+    m = load(d, decisions)
+    for it in m.items:
+        title = m.A.title(it.a) if it.a is not None else m.B.title(it.b)
+        if field_choices and title in field_choices:
+            it.decision = "f"
+            it.field_choices = field_choices[title]
+    m.apply()
+    out = d / "merged.kdbx"
+    kpmerge.save_db(m.A.kp, out)
+    return PyKeePass(str(out), password="passA"), m
+
+
+def find(kp, title, **kw):
+    res = [e for e in kp.find_entries(title=title, **kw) if not e.is_a_history_entry]
+    return res
+
+
+def one(kp, title):
+    res = find(kp, title)
+    assert len(res) == 1, (title, res)
+    return res[0]
+
+
+def test_plan_suggestions(dbs):
+    m = load(dbs)
+    got = {}
+    for it in m.items:
+        title = m.A.title(it.a) if it.a is not None else m.B.title(it.b)
+        got[title] = (it.kind, it.suggestion)
+    assert got == {
+        "Mail": ("group_both", "a"),
+        "Travel": ("group_only_b", "i"),
+        "Recycle Bin": ("group_only_a", "k"),
+        "Bank": ("entry_both", "b"),           # changed on both, B newer
+        "Amazon": ("entry_both", "m"),         # URL only in A, notes only in B
+        "GitHub": ("entry_both", "b"),         # only B changed
+        "Netflix": ("entry_dup", "k"),         # created separately, different passwords
+        "Old Forum": ("entry_only_a", "d"),    # deleted in B
+        "Gym": ("entry_only_b", "i"),          # deleted in A, but modified in B afterwards
+        "New Laptop PIN": ("entry_only_a", "k"),
+        "Router": ("entry_both", "b"),         # no common history, B newer
+        "Server": ("entry_both", "b"),
+        "VPN": ("entry_both", "a"),
+        "Shop": ("entry_both", "a"),           # moved to recycle bin in A
+        "Airline": ("entry_only_b", "i"),
+    }
+    assert m.auto_identical == 3
+    amazon = next(it for it in m.items if it.a is not None and m.A.title(it.a) == "Amazon")
+    assert amazon.field_choices == {"str:URL": "a", "str:Notes": "b"}
+
+
+def test_apply_suggestions(dbs):
+    kp, m = merge(dbs)
+    assert one(kp, "GitHub").password == "gh-B-new"
+    amazon = one(kp, "Amazon")
+    assert amazon.url == "https://www.amazon.de/login"
+    assert amazon.notes == "Prime member\nPrime cancelled 2026-04"
+    # both previous versions are kept in history
+    hist_notes = {(h.url, h.notes) for h in amazon.history}
+    assert ("https://www.amazon.de/login", "Prime member") in hist_notes
+    assert ("https://amazon.de", "Prime member\nPrime cancelled 2026-04") in hist_notes
+    bank = one(kp, "Bank")
+    assert bank.password == "bank-B-newest"
+    assert "bank-A-new" in {h.password for h in bank.history}
+    assert "bank-old" in {h.password for h in bank.history}
+    assert find(kp, "Old Forum") == []
+    assert one(kp, "Shop").group.name == "Recycle Bin"
+    assert one(kp, "New Laptop PIN").password == "1234"
+    assert one(kp, "Airline").group.name == "Travel"
+    assert sorted(e.password for e in find(kp, "Netflix")) == ["nfx-A", "nfx-B"]
+    assert kp.find_groups(name="Mail", first=True) is not None
+    assert kp.find_groups(name="Email", first=True) is None
+    vpn = one(kp, "VPN")
+    assert vpn.get_custom_property("OTP seed") == "JBSWY3DPEHPK3PXP"
+    assert vpn.is_custom_property_protected("OTP seed")
+    assert one(kp, "Gym").notes == "locker 12, renewed"
+    srv = one(kp, "Server")
+    assert [a.filename for a in srv.attachments] == ["server.key"]
+    assert srv.attachments[0].data == mk.ATTACHMENT
+    assert one(kp, "Router").password == "router-B"
+    assert "router-A" in {h.password for h in one(kp, "Router").history}
+    # calendar: identical content, histories merged (B's intermediate "temp" version kept)
+    assert "temp" in {h.notes for h in one(kp, "Calendar").history}
+    # deletion records: Old Forum recorded, Gym (re-added) not
+    deleted = {kpmerge.uid(d) for d in kp.tree.getroot().findall("Root/DeletedObjects/DeletedObject")}
+    old_forum_uuid = PyKeePass(str(dbs / "base.kdbx"), password="base").find_entries(title="Old Forum", first=True).uuid
+    assert old_forum_uuid.bytes in deleted
+    assert one(kp, "Gym").uuid.bytes not in deleted
+    # all uuids unique
+    uuids = [e.uuid for e in kp.entries if not e.is_a_history_entry]
+    assert len(uuids) == len(set(uuids)) == 15
+
+
+def test_overrides(dbs):
+    kp, m = merge(dbs, decisions={"GitHub": "a", "Old Forum": "k", "Airline": "s", "Travel": "s",
+                                  "Netflix": "b", "Mail": "b", "Shop": "b", "Router": "k"})
+    gh = one(kp, "GitHub")
+    assert gh.password == "gh-old-pass"
+    assert "gh-B-new" in {h.password for h in gh.history}   # B's version preserved in history
+    assert one(kp, "Old Forum").password == "forum123"
+    assert find(kp, "Airline") == []
+    assert kp.find_groups(name="Travel", first=True) is None
+    assert [e.password for e in find(kp, "Netflix")] == ["nfx-B"]
+    assert kp.find_groups(name="Email", first=True) is not None
+    assert one(kp, "Shop").group.name == "Internet"
+    routers = sorted((e.title, e.password) for e in kp.entries
+                     if not e.is_a_history_entry and e.title.startswith("Router"))
+    assert routers == [("Router", "router-A"), ("Router [phone]", "router-B")]
+
+
+def test_skipped_parent_group_falls_back(dbs):
+    # group Travel skipped but entry Airline added -> lands in nearest existing ancestor (root)
+    kp, m = merge(dbs, decisions={"Travel": "s"})
+    assert one(kp, "Airline").group.is_root_group
+
+
+def test_field_by_field(dbs):
+    kp, m = merge(dbs, field_choices={"Router": {"str:Password": "a", "str:URL": "b"},
+                                      "Server": {"str:Notes": "a", "Attachments": "b"}})
+    r = one(kp, "Router")
+    assert (r.password, r.url) == ("router-A", "http://192.168.1.1")
+    srv = one(kp, "Server")
+    assert srv.notes == "line 1\nline 2\nline 3"
+    assert srv.attachments[0].data == mk.ATTACHMENT
+
+
+def test_inputs_untouched(dbs):
+    before = {p: p.read_bytes() for p in (dbs / "A.kdbx", dbs / "B.kdbx")}
+    merge(dbs)
+    assert before == {p: p.read_bytes() for p in before}
+
+
+@pytest.mark.skipif(shutil.which("keepassxc-cli") is None, reason="keepassxc-cli not installed")
+def test_keepassxc_reads_output(dbs):
+    merge(dbs)
+    out = dbs / "merged.kdbx"
+    r = subprocess.run(["keepassxc-cli", "ls", "-R", "-f", str(out)], input="passA\n",
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    for title in ["Airline", "Gym", "Netflix", "New Laptop PIN", "Server"]:
+        assert title in r.stdout
+    r = subprocess.run(["keepassxc-cli", "show", "-s", "-a", "Password", str(out), "Banking/Bank"],
+                       input="passA\n", capture_output=True, text=True)
+    assert r.stdout.strip().splitlines()[-1] == "bank-B-newest", r.stdout + r.stderr
+    r = subprocess.run(["keepassxc-cli", "attachment-export", "--stdout", str(out), "Misc/Server", "server.key"],
+                       input=b"passA\n", capture_output=True)
+    assert mk.ATTACHMENT in r.stdout, r.stderr
+
+
+def test_cli_end_to_end(dbs):
+    pexpect = pytest.importorskip("pexpect")
+    out = dbs / "cli_out.kdbx"
+    c = pexpect.spawn(sys.executable, [str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx"),
+                                       "-o", str(out), "--no-color"], encoding="utf-8", timeout=60)
+    c.expect("Password for A")
+    c.sendline("wrong")
+    c.expect("Wrong password")
+    c.expect("Password for A")
+    c.sendline("passA")
+    c.expect("Password for B")
+    c.sendline("passB")
+    c.expect("Press Enter")
+    c.sendline("")
+    c.expect(r"\[1/15\]")
+    c.expect(r"Choice \[a\]: ")
+    c.sendline("b")                       # group: take B's name "Email"
+    c.expect(r"\[2/15\]")
+    c.expect(r"Choice \[i\]: ")
+    c.sendline("u")                       # go back
+    c.expect(r"\[1/15\]")
+    c.expect(r"Choice \[b\]: ")           # previous decision is remembered
+    c.sendline("")
+    c.expect(r"Choice \[i\]: ")
+    c.sendline("!")
+    c.expect(r"\[y/N\]: ")
+    c.sendline("y")
+    c.expect("Summary of the merge")
+    c.expect("Choice: ")
+    c.sendline("e 4")                     # revisit Bank
+    c.expect(r"Choice \[b\]: ")
+    c.sendline("r")                       # reveal passwords
+    c.expect("bank-B-newest")
+    c.expect(r"Choice \[b\]: ")
+    c.sendline("a")
+    c.expect("Choice: ")
+    c.sendline("w")
+    c.expect(r"Choice \[a\]: ")
+    c.sendline("n")
+    c.expect("New password: ")
+    c.sendline("newpw")
+    c.expect("Repeat new password: ")
+    c.sendline("newpw")
+    c.expect("Output file")
+    c.sendline("")
+    c.expect("verified")
+    c.expect(pexpect.EOF)
+    kp = PyKeePass(str(out), password="newpw")
+    assert kp.find_groups(name="Email", first=True) is not None
+    assert one(kp, "Bank").password == "bank-A-new"
+    assert one(kp, "GitHub").password == "gh-B-new"
+
+
+def test_cli_quit_writes_nothing(dbs):
+    pexpect = pytest.importorskip("pexpect")
+    out = dbs / "never.kdbx"
+    c = pexpect.spawn(sys.executable, [str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx"),
+                                       "-o", str(out), "--no-color"], encoding="utf-8", timeout=60)
+    c.expect("Password for A")
+    c.sendline("passA")
+    c.expect("Password for B")
+    c.sendline("passB")
+    c.expect("Press Enter")
+    c.sendline("")
+    c.expect(r"Choice \[a\]: ")
+    c.sendline("q")
+    c.expect(r"\[y/N\]: ")
+    c.sendline("y")
+    c.expect("Nothing was written")
+    c.expect(pexpect.EOF)
+    assert not out.exists()
+
+
+def _xc(*args, stdin="pw\n"):
+    return subprocess.run(["keepassxc-cli", *args], input=stdin.encode(), capture_output=True)
+
+
+@pytest.mark.skipif(shutil.which("keepassxc-cli") is None, reason="keepassxc-cli not installed")
+def test_keepassxc_created_kdbx3_databases(tmp_path):
+    """Inputs written by KeePassXC (KDBX 3.1 with Meta/HeaderHash) must merge into a file KeePassXC reads."""
+    import time
+    base, a, b, out = (tmp_path / n for n in ("base.kdbx", "A.kdbx", "B.kdbx", "M.kdbx"))
+    _xc("db-create", "-p", str(base), stdin="pw\npw\n")
+    _xc("mkdir", str(base), "Web")
+    for t in ("Alpha", "Beta", "Gamma"):
+        _xc("add", "-u", f"user{t}", "-p", str(base), f"Web/{t}", stdin=f"pw\nsecret{t}\n")
+    shutil.copy(base, a)
+    shutil.copy(base, b)
+    time.sleep(1.1)
+    _xc("edit", "-p", str(a), "Web/Alpha", stdin="pw\nnewA\n")
+    time.sleep(1.1)
+    _xc("edit", "--url", "https://beta.example", str(b), "Web/Beta")
+    _xc("rm", str(b), "Web/Gamma")  # moves to recycle bin
+    payload = tmp_path / "note.txt"
+    payload.write_bytes(b"attached!\n")
+    _xc("attachment-import", str(b), "Web/Beta", "note.txt", str(payload))
+
+    A = kpmerge.Db(PyKeePass(str(a), password="pw"), "A", a)
+    B = kpmerge.Db(PyKeePass(str(b), password="pw"), "B", b)
+    assert A.kp.version < (4, 0)
+    m = kpmerge.Merger(A, B)
+    m.plan()
+    for it in m.items:
+        it.decision = it.suggestion
+    m.apply()
+    kpmerge.save_db(A.kp, out)
+
+    r = _xc("ls", "-R", str(out))
+    assert r.returncode == 0, r.stderr
+    assert b"Recycle Bin/\n  Gamma" in r.stdout
+    assert b"Password: newA" in _xc("show", "-s", str(out), "Web/Alpha").stdout
+    assert b"https://beta.example" in _xc("show", str(out), "Web/Beta").stdout
+    assert _xc("attachment-export", "--stdout", str(out), "Web/Beta", "note.txt").stdout.endswith(b"attached!\n")
