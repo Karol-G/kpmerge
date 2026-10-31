@@ -294,6 +294,9 @@ class Merger:
         self.auto_history: list[tuple] = []   # (a_el, b_el) entries with equal content but differing history
         self.log: list[str] = []
         self._bin_index = None
+        self._bins_cache = None
+        self._icon_index = None
+        self.history_trimmed = 0
         self.new_deletions: dict[bytes, datetime] = {}
 
     # ---------------- planning
@@ -523,7 +526,13 @@ class Merger:
                 self.log.append(f"deleted group '{path}'")
         self._fix_recycle_bin()
         self._finalize_deleted_objects()
+        self.binaries_removed = compact_binaries(A.kp)
         A.refresh()
+        if self.history_trimmed:
+            self.log.append(f"removed {self.history_trimmed} oldest history version(s) beyond the database's "
+                            f"history limits (as KeePass does)")
+        if self.binaries_removed:
+            self.log.append(f"dropped {self.binaries_removed} unreferenced/duplicate attachment blob(s)")
 
     def _fix_recycle_bin(self):
         """If A has no (existing) recycle bin but B's recycle bin group was added, adopt it."""
@@ -670,17 +679,18 @@ class Merger:
         return out
 
     def _merge_history(self, target, extra):
-        """Union of target's history and extra versions, dedup by (mtime, strings, binaries), sorted."""
+        """Union of target's history and extra versions, sorted, limited like KeePass does.
+
+        As in KeePass's own synchronisation, versions with the same modification time are the same
+        version (apps differ in trivia such as storing empty fields), so only the first is kept.
+        """
         A = self.A
         h = target.find("History")
         items = list(h.findall("Entry")) if h is not None else []
         cur_key = self._version_key(target)
-
-        def key(e):
-            return self._version_key(e)
         seen, merged = set(), []
         for e in items + extra:
-            k = key(e)
+            k = self._version_key(e)
             if k in seen or k == cur_key:
                 continue
             seen.add(k)
@@ -698,13 +708,48 @@ class Merger:
             if u is not None:
                 u.text = tu
             h.append(e)
+        self._enforce_history_limits(target)
 
     def _version_key(self, e):
-        A = self.A
-        strings = tuple(sorted((s.findtext("Key"), s.findtext("Value") or "") for s in e.findall("String")))
-        bins = tuple(sorted((b.findtext("Key"), (b.find("Value").get("Ref") if b.find("Value") is not None else ""))
-                            for b in e.findall("Binary")))
-        return (str(A.mtime(e)), strings, bins, e.findtext("Tags") or "")
+        t = self.A.mtime(e)
+        if t is not None:
+            return ("t", t.replace(microsecond=0))
+        strings = tuple(sorted((s.findtext("Key"), s.findtext("Value") or "") for s in e.findall("String")
+                               if s.findtext("Value")))
+        return ("c", strings)
+
+    def _entry_size(self, e) -> int:
+        size = len(etree.tostring(e))
+        for b in e.findall("Binary"):
+            v = b.find("Value")
+            if v is not None and v.get("Ref") is not None:
+                size += len(self.A.kp.binaries[int(v.get("Ref"))]) if self._bins_cache is None else \
+                    len(self._bins_cache[int(v.get("Ref"))])
+        return size
+
+    def _enforce_history_limits(self, target):
+        """Apply the database's HistoryMaxItems / HistoryMaxSize (oldest versions go first), like KeePass."""
+        meta = self.A.xml.find("Meta")
+        try:
+            max_items = int(meta.findtext("HistoryMaxItems") or -1)
+            max_size = int(meta.findtext("HistoryMaxSize") or -1)
+        except ValueError:
+            return
+        h = target.find("History")
+        if h is None:
+            return
+        items = list(h.findall("Entry"))
+        while max_items >= 0 and len(items) > max_items:
+            h.remove(items.pop(0))
+            self.history_trimmed += 1
+        if max_size >= 0:
+            self._bins_cache = self.A.kp.binaries
+            sizes = [self._entry_size(e) for e in items]
+            while items and sum(sizes) > max_size:
+                h.remove(items.pop(0))
+                sizes.pop(0)
+                self.history_trimmed += 1
+            self._bins_cache = None
 
     def _copy_field(self, target, bel, name):
         A = self.A
@@ -759,21 +804,33 @@ class Merger:
             v.text = None
             v.set("Ref", str(self._bin_index[h]))
         for ci in c.iter("CustomIconUUID"):
-            self._import_icon(ci.text)
+            ci.text = self._import_icon(ci.text)
         return c
 
     def _import_icon(self, text):
+        """Make B's custom icon available in A; returns the icon UUID to reference in A.
+
+        An icon with identical image data that A already has is reused (devices that downloaded
+        favicons separately store the same image under different UUIDs)."""
         if not text:
-            return
+            return text
         A, B = self.A, self.B
         meta = A.xml.find("Meta")
         icons = meta.find("CustomIcons")
         if icons is None:
             icons = etree.SubElement(meta, "CustomIcons")
+        if self._icon_index is None:
+            self._icon_index = {}
+            for i in icons.findall("Icon"):
+                self._icon_index.setdefault(i.findtext("Data") or "", i.findtext("UUID"))
         if any(i.findtext("UUID") == text for i in icons.findall("Icon")):
-            return
+            return text
         for i in B.xml.findall("Meta/CustomIcons/Icon"):
             if i.findtext("UUID") == text:
+                data = i.findtext("Data") or ""
+                if data in self._icon_index:
+                    return self._icon_index[data]
+                self._icon_index[data] = text
                 ni = copy.deepcopy(i)
                 for t in ni.iter():
                     if t.tag in TIME_TAGS and t.text:
@@ -781,7 +838,8 @@ class Merger:
                         if dt is not None:
                             t.text = A.encode_time(dt)
                 icons.append(ni)
-                return
+                return text
+        return text
 
     def _resolve_parent(self, bel):
         """Group in output corresponding to B's parent of bel (or nearest existing ancestor)."""
@@ -820,6 +878,106 @@ class Merger:
         for u, d in existing.items():
             if u in present:
                 do.remove(d)
+
+
+def compact_binaries(kp: PyKeePass) -> int:
+    """Rebuild the attachment pool: drop blobs no entry/history references and merge identical ones.
+
+    KeePass rebuilds the pool like this on every save; pykeepass keeps everything. Returns the
+    number of removed blobs."""
+    data = kp.binaries
+    values = [b.find("Value") for b in kp.tree.getroot().find("Root").iter("Binary")]
+    values = [v for v in values if v is not None and v.get("Ref") is not None]
+    keep, by_hash, remap = [], {}, {}
+    for v in values:
+        old = int(v.get("Ref"))
+        if old not in remap:
+            h = hashlib.sha256(data[old]).digest()
+            if h not in by_hash:
+                by_hash[h] = len(keep)
+                keep.append(old)
+            remap[old] = by_hash[h]
+        v.set("Ref", str(remap[old]))
+    if kp.version >= (4, 0):
+        pool = kp.payload.inner_header.binary
+        new = [pool[i] for i in keep]
+        del pool[:]
+        pool.extend(new)
+    else:
+        bins_el = kp.tree.getroot().find("Meta/Binaries")
+        if bins_el is not None:
+            elems = {int(e.get("ID")): e for e in bins_el.findall("Binary")}
+            for e in list(bins_el):
+                bins_el.remove(e)
+            for n, i in enumerate(keep):
+                elems[i].set("ID", str(n))
+                bins_el.append(elems[i])
+    return len(data) - len(keep)
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def db_stats(kp: PyKeePass, path: Path) -> list[str]:
+    """Size breakdown with aggregate numbers only (no titles, usernames or other content)."""
+    root = kp.tree.getroot()
+    data = kp.binaries
+    entries = [e for g in root.find("Root/Group").iter("Group") for e in g.findall("Entry")]
+    hist = [h for e in entries for h in e.findall("History/Entry")]
+    hist_counts = [len(e.findall("History/Entry")) for e in entries]
+    refs = [int(v.get("Ref")) for b in root.find("Root").iter("Binary")
+            for v in [b.find("Value")] if v is not None and v.get("Ref") is not None]
+    used = set(refs)
+    hashes = {}
+    for i, d in enumerate(data):
+        hashes.setdefault(hashlib.sha256(d).digest(), []).append(i)
+    dup_bins = [i for ids in hashes.values() for i in ids[1:]]
+    cur_refs = {int(v.get("Ref")) for e in entries for b in e.findall("Binary")
+                for v in [b.find("Value")] if v is not None and v.get("Ref") is not None}
+    icons = root.findall("Meta/CustomIcons/Icon")
+    icon_bytes = [len(base64.b64decode(i.findtext("Data") or "")) for i in icons]
+    icon_used = {c.text for c in root.find("Root").iter("CustomIconUUID") if c.text}
+    icon_data = {}
+    for i in icons:
+        icon_data.setdefault(i.findtext("Data") or "", []).append(i)
+    icon_dups = sum(len(v) - 1 for v in icon_data.values())
+    hist_xml = sum(len(etree.tostring(h)) for h in hist)
+    meta = root.find("Meta")
+    hdr = kp.kdbx.header.value.dynamic_header
+    try:
+        comp = "compressed" if hdr.compression_flags.data.compression else "NOT compressed"
+    except Exception:
+        comp = "?"
+    max_items, max_size = meta.findtext("HistoryMaxItems"), meta.findtext("HistoryMaxSize")
+    over = sum(1 for c in hist_counts if max_items and int(max_items) >= 0 and c > int(max_items))
+    return [
+        f"{path}: {human(path.stat().st_size)} on disk, KDBX {kp.version[0]}.{kp.version[1]}, {comp}",
+        f"  XML (uncompressed, attachments excluded): {human(len(etree.tostring(root)))}",
+        f"  entries: {len(entries)}, history versions: {len(hist)} "
+        f"(max per entry {max(hist_counts, default=0)}; XML {human(hist_xml)})",
+        f"  history limits: {max_items} versions / {human(int(max_size)) if max_size and int(max_size) >= 0 else 'none'}"
+        f" per entry; entries over the version limit: {over}",
+        f"  attachment blobs: {len(data)} = {human(sum(map(len, data)))}; "
+        f"used by current entries: {len(cur_refs)} ({human(sum(len(data[i]) for i in cur_refs))}), "
+        f"only by history: {len(used - cur_refs)} ({human(sum(len(data[i]) for i in used - cur_refs))}), "
+        f"unreferenced: {len(set(range(len(data))) - used)} "
+        f"({human(sum(len(data[i]) for i in set(range(len(data))) - used))}), "
+        f"duplicate content: {len(dup_bins)} ({human(sum(len(data[i]) for i in dup_bins))})",
+        f"  custom icons: {len(icons)} = {human(sum(icon_bytes))}; unused: "
+        f"{sum(1 for i in icons if i.findtext('UUID') not in icon_used)}, duplicate images: {icon_dups}",
+        f"  deletion records: {len(root.findall('Root/DeletedObjects/DeletedObject'))}",
+    ]
+
+
+def stats_main(paths: list[Path]) -> int:
+    for path in paths:
+        kp, _ = open_db(path, "", None)
+        print("\n".join(db_stats(kp, path)))
+    return 0
 
 
 # ----------------------------------------------------------------------------- terminal UI
@@ -1191,7 +1349,7 @@ def save_db(kp: PyKeePass, path) -> None:
 
 def open_db(path: Path, label: str, keyfile, max_tries=3) -> tuple[PyKeePass, str | None]:
     for attempt in range(max_tries):
-        pw = getpass.getpass(f"Password for {label} ({path}): ")
+        pw = getpass.getpass(f"Password for {label + ' ' if label else ''}({path}): ")
         try:
             return PyKeePass(str(path), password=pw or None, keyfile=keyfile), pw
         except CredentialsError:
@@ -1204,7 +1362,9 @@ def main(argv=None):
         description="Interactively merge two out-of-sync KeePass 2 databases. Runs on a private terminal "
                     "screen: nothing from the databases is left in the terminal scrollback.")
     p.add_argument("a", type=Path, help="database A (e.g. computer copy) - used as base for format/settings")
-    p.add_argument("b", type=Path, help="database B (e.g. phone copy)")
+    p.add_argument("b", type=Path, nargs="?", help="database B (e.g. phone copy)")
+    p.add_argument("--stats", action="store_true",
+                   help="only print a size breakdown (aggregate numbers, no content) of the given file(s)")
     p.add_argument("-o", "--output", type=Path, help="merged output file (default: <A>_merged.kdbx)")
     p.add_argument("--keyfile-a", type=Path)
     p.add_argument("--keyfile-b", type=Path)
@@ -1213,6 +1373,10 @@ def main(argv=None):
     p.add_argument("--no-color", action="store_true")
     args = p.parse_args(argv)
 
+    if args.stats:
+        return stats_main([f for f in (args.a, args.b) if f is not None])
+    if args.b is None:
+        p.error("two databases are needed for merging")
     for f in (args.a, args.b):
         if not f.is_file():
             sys.exit(f"File not found: {f}")

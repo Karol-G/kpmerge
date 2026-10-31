@@ -44,6 +44,12 @@ session logging, or running it through an assistant/IDE shell that captures outp
   credentials for the output (A's, B's or a new password) and the file is written. The default
   output is `<A>_merged.kdbx`. The inputs are never modified unless you explicitly choose one as
   the output, in which case a `.bak` copy is made first. The output is then re-opened to verify it.
+* The merged file stays about as large as the larger input. Versions with the same modification
+  time count as the same version, as in KeePass's own sync. History is trimmed to the database's
+  limits (`HistoryMaxItems`/`HistoryMaxSize`, default 10 versions / 6 MB per entry). Identical
+  custom icons are reused, and attachment data that nothing references is dropped.
+* `python kpmerge.py --stats FILE [FILE]` prints a size breakdown: entries, history, attachments,
+  icons. It shows only aggregate numbers, no content.
 * A is the base: file format (KDBX 3.1 or 4), encryption settings and database metadata come from A.
 
 Afterwards, copy the merged file to both devices so they share the same state again.
