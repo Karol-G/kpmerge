@@ -1,4 +1,5 @@
 import io
+import re
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,7 @@ def merge(d, decisions=None, field_choices=None):
     kpmerge.save_db(m.A.kp, out)
     kp = PyKeePass(str(out), password="passA")
     assert projected == len([e for e in kp.entries if not e.is_a_history_entry])  # summary count is exact
+    assert kpmerge.strict_problems(kp) == []                                         # Bitwarden-safe
     return kp, m
 
 
@@ -379,7 +381,33 @@ def test_keepassxc_created_kdbx3_databases(tmp_path):
 
     r = _xc("ls", "-R", str(out))
     assert r.returncode == 0, r.stderr
+    # every timestamp must be exactly KeePass's KDBX3 form (Bitwarden's importer rejects anything else)
+    merged = PyKeePass(str(out), password="pw")
+    assert kpmerge.strict_problems(merged) == []
+    times = [el.text for el in merged.tree.getroot().iter()
+             if isinstance(el.tag, str) and el.tag in kpmerge.TIME_ELEMENT_TAGS and el.text]
+    assert times and all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", t) for t in times), \
+        sorted({re.sub(r"\d", "9", t) for t in times})
     assert b"Recycle Bin/\n  Gamma" in r.stdout
     assert b"Password: newA" in _xc("show", "-s", str(out), "Web/Alpha").stdout
     assert b"https://beta.example" in _xc("show", str(out), "Web/Beta").stdout
     assert _xc("attachment-export", "--stdout", str(out), "Web/Beta", "note.txt").stdout.endswith(b"attached!\n")
+
+
+@pytest.mark.skipif(shutil.which("keepassxc-cli") is None, reason="keepassxc-cli not installed")
+def test_strict_check_flags_pykeepass_style_times(tmp_path):
+    """Regression: pykeepass writes KDBX3 times as '...+00:00' (with microseconds); Bitwarden rejects that."""
+    from datetime import datetime, timezone
+    src = tmp_path / "x.kdbx"
+    _xc("db-create", "-p", str(src), stdin="pw\npw\n")
+    _xc("add", "-u", "u", "-p", str(src), "E", stdin="pw\nsecret\n")
+    kp = PyKeePass(str(src), password="pw")
+    assert kp.version < (4, 0)
+    e = kp.find_entries(title="E", first=True)
+    e.mtime = datetime.now(timezone.utc)                  # pykeepass: isoformat with +00:00 / microseconds
+    assert "+00:00" in e._element.findtext("Times/LastModificationTime")
+    assert kpmerge.strict_problems(kp)
+    kpmerge.save_db(kp, tmp_path / "y.kdbx")
+    kp2 = PyKeePass(str(tmp_path / "y.kdbx"), password="pw")
+    assert kpmerge.strict_problems(kp2) == []
+    assert kp2.find_entries(title="E", first=True).mtime.replace(microsecond=0) == e.mtime.replace(microsecond=0)

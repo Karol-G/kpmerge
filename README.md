@@ -57,6 +57,11 @@ inputs and of the merged database.
   (`<output>_bitwarden.kdbx`, same password). It keeps all entries with their fields, but drops
   entry history, custom icons, the recycle bin and its entries, deletion records and, if you
   choose, attachments. The merged database itself stays complete.
+* Files are written in the strict form that Bitwarden's "KeePass (kdbx)" import requires. That
+  importer uses the Rust `keepass` crate and has a 10 MiB limit. In KDBX 3.1, every timestamp is
+  exactly `YYYY-MM-DDTHH:MM:SSZ`; pykeepass's own `+00:00`/microsecond times would make Bitwarden
+  reject the file as "not formatted correctly". After saving, each file is checked against the
+  same rules (dates, flags, IDs) and the size limit.
 * `python kpmerge.py --stats FILE [FILE]` prints a size breakdown: entries, history, attachments,
   icons. It shows only aggregate numbers, no content.
 * A is the base: file format (KDBX 3.1 or 4), encryption settings and database metadata come from A.

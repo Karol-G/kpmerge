@@ -119,6 +119,7 @@ def test_slim_bitwarden_copy(tmp_path):
     assert st["history"] == 40 * 8 and st["attachments"] == 39
     assert os.path.getsize(dst) < 0.2 * os.path.getsize(src)
     bw = PyKeePass(str(dst), password="pw")
+    assert kpmerge.strict_problems(bw) == []
     live = [e for e in bw.entries if not e.is_a_history_entry]
     assert len(live) == 39 and not any(e.history for e in live) and not any(e.attachments for e in live)
     assert len(bw.binaries) == 0 and not bw.tree.getroot().findall("Meta/CustomIcons/Icon")

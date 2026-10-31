@@ -144,6 +144,8 @@ class Db:
             return None
 
     def encode_time(self, dt: datetime) -> str:
+        if self.kp.version < (4, 0):
+            return dt.astimezone(timezone.utc).strftime(KEEPASS_TIME_FMT)
         return self.kp._encode_time(dt)
 
     def time(self, el, tag):
@@ -929,6 +931,20 @@ def compact_binaries(kp: PyKeePass) -> int:
     return len(data) - len(keep)
 
 
+def report_compat(ui, kp: PyKeePass, path: Path) -> None:
+    """Show whether a saved file passes the strict-reader checks and Bitwarden's size limit."""
+    probs = strict_problems(kp)
+    size = path.stat().st_size
+    if probs:
+        ui.out(ui.s(f"  WARNING: strict readers (e.g. Bitwarden) may reject {path.name}: {'; '.join(probs)}",
+                    "red", "b"))
+    else:
+        ui.out(f"  Format check passed (dates, flags, IDs as strict KDBX readers such as Bitwarden expect).")
+    if size > BITWARDEN_MAX_BYTES:
+        ui.out(ui.s(f"  Note: {path.name} is {human(size)}, above Bitwarden's import limit of "
+                    f"{human(BITWARDEN_MAX_BYTES)}; use the slimmed Bitwarden copy for importing.", "yellow"))
+
+
 def make_slim_copy(src: Path, dst: Path, password, keyfile, drop_attachments: bool) -> dict:
     """Write a slimmed copy of src for importing into other password managers (e.g. Bitwarden).
 
@@ -1006,6 +1022,8 @@ def offer_slim_copy(ui, out_path: Path, kp, protected_paths) -> str | None:
     ui.out(f"  {st['entries']} entries; removed: {st['history']} history versions, {st['icons']} custom icons, "
            f"{st['recycled']} entries in the recycle bin"
            + (f", {st['attachments']} attachments" if drop else ""))
+    report_compat(ui, PyKeePass(str(path), password=kp.password, keyfile=kp.keyfile), path)
+    ui.out("  Import it in Bitwarden with the format \"KeePass (kdbx)\" and the merged file's password.")
     return f"Bitwarden copy written to {path} ({human(st['size'])}, {st['entries']} entries)."
 
 
@@ -1050,7 +1068,8 @@ def db_stats(kp: PyKeePass, path: Path) -> list[str]:
     over = sum(1 for c in hist_counts if max_items and int(max_items) >= 0 and c > int(max_items))
     return [
         f"{path}: {human(path.stat().st_size)} on disk, KDBX {kp.version[0]}.{kp.version[1]}, {comp}",
-        f"  XML (uncompressed, attachments excluded): {human(len(etree.tostring(root)))}",
+        f"  XML (uncompressed, {'attachments excluded' if kp.version >= (4, 0) else 'incl. attachments'}): "
+        f"{human(len(etree.tostring(root)))}",
         f"  entries: {len(entries)}, history versions: {len(hist)} "
         f"(max per entry {max(hist_counts, default=0)}; XML {human(hist_xml)})",
         f"  history limits: {max_items} versions / {human(int(max_size)) if max_size and int(max_size) >= 0 else 'none'}"
@@ -1443,19 +1462,105 @@ class UI:
 
 # ----------------------------------------------------------------------------- CLI
 
-def save_db(kp: PyKeePass, path) -> None:
-    """Save, working around pykeepass leaving a stale Meta/HeaderHash in KDBX 3.x files.
+ISO_TIME_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?$")
+KEEPASS_TIME_FMT = "%Y-%m-%dT%H:%M:%SZ"
+USER_TEXT_TAGS = {"Value", "Key"}   # field names/values are user data, never rewritten
 
-    pykeepass rotates the header seeds on save but does not recompute HeaderHash, which makes
-    KeePass/KeePassXC reject the file ("Header doesn't match hash"). The element is optional,
-    so it is removed (KeePass writes a fresh one on its next save).
+
+def _parse_iso(text: str) -> datetime:
+    dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def normalize_times(kp: PyKeePass) -> int:
+    """Write every timestamp exactly as KeePass does; returns the number of rewritten values.
+
+    pykeepass writes times it sets itself in KDBX 3.x as Python isoformat ("...+00:00", often with
+    microseconds). KeePass/KeePassXC tolerate that, but strict readers do not: Bitwarden's KDBX
+    import (Rust crate `keepass`) accepts only "%Y-%m-%dT%H:%M:%SZ" or base64 and otherwise
+    rejects the whole file as corrupt. KDBX 4 times must be base64 (8-byte little-endian seconds).
     """
+    v4 = kp.version >= (4, 0)
+    n = 0
+    for el in kp.tree.getroot().iter():
+        if not isinstance(el.tag, str) or el.tag in USER_TEXT_TAGS or not el.text:
+            continue
+        text = el.text.strip()
+        if not ISO_TIME_RE.match(text):
+            continue
+        dt = _parse_iso(text).replace(microsecond=0)
+        new = kp._encode_time(dt) if v4 else dt.strftime(KEEPASS_TIME_FMT)
+        if new != el.text:
+            el.text = new
+            n += 1
+    return n
+
+
+def save_db(kp: PyKeePass, path) -> None:
+    """Save in a form strict KDBX readers accept (KeePass, KeePassXC, Bitwarden's importer).
+
+    * timestamps are normalized (see normalize_times)
+    * KDBX 3.x: the stale Meta/HeaderHash pykeepass leaves behind is removed. pykeepass rotates the
+      header seeds on save without recomputing it, so readers would report "Header doesn't match
+      hash". The element is optional; KeePass writes a fresh one on its next save.
+    """
+    normalize_times(kp)
     if kp.version < (4, 0):
         meta = kp.tree.getroot().find("Meta")
         hh = meta.find("HeaderHash") if meta is not None else None
         if hh is not None:
             meta.remove(hh)
     kp.save(str(path))
+
+
+BITWARDEN_MAX_BYTES = 10 * 1024 * 1024   # Bitwarden's KDBX import limit (10 MiB)
+TIME_ELEMENT_TAGS = TIME_TAGS | {"DatabaseNameChanged", "DatabaseDescriptionChanged", "DefaultUserNameChanged",
+                                 "MasterKeyChanged", "RecycleBinChanged", "EntryTemplatesGroupChanged",
+                                 "SettingsChanged", "LastModificationTime"}
+BOOL_TAGS = {"Expires", "EnableAutoType", "EnableSearching", "IsExpanded", "RecycleBinEnabled",
+             "ProtectTitle", "ProtectUserName", "ProtectPassword", "ProtectURL", "ProtectNotes",
+             "Enabled", "Compressed"}
+
+
+def strict_problems(kp: PyKeePass) -> list[str]:
+    """Check the rules strict KDBX readers enforce (modelled on the Rust `keepass` crate Bitwarden uses).
+
+    Returns content-free problem descriptions; an empty list means the file should import."""
+    v4 = kp.version >= (4, 0)
+    probs = []
+    root = kp.tree.getroot()
+    bad_times = 0
+    for el in root.iter():
+        if not isinstance(el.tag, str) or el.tag not in TIME_ELEMENT_TAGS or el.text is None:
+            continue
+        t = el.text.strip()
+        try:
+            datetime.strptime(t, KEEPASS_TIME_FMT)
+            ok = True
+        except ValueError:
+            try:
+                ok = len(base64.b64decode(t, validate=True)) >= 8
+            except Exception:
+                ok = False
+        bad_times += not ok
+    if bad_times:
+        probs.append(f"{bad_times} timestamp(s) in a format strict readers reject")
+    bad_bools = sum(1 for el in root.iter() if isinstance(el.tag, str) and el.tag in BOOL_TAGS
+                    and el.text is not None and el.text.strip().lower() not in ("true", "false", "1", "0", "null", ""))
+    if bad_bools:
+        probs.append(f"{bad_bools} invalid boolean value(s)")
+    groups = list(root.find("Root").iter("Group"))
+    if any(g.findtext("UUID") in (None, "") or g.find("Name") is None for g in groups):
+        probs.append("group without UUID or Name")
+    entries = [e for g in groups for e in g.findall("Entry")]
+    if any(not e.findtext("UUID") for e in entries):
+        probs.append("entry without UUID")
+    for what, items in (("entry", entries), ("group", groups)):
+        ids = [i.findtext("UUID") for i in items]
+        dups = len(ids) - len(set(ids))
+        if dups:
+            probs.append(f"{dups} duplicate {what} UUID(s)")
+    return probs
 
 
 def open_db(path: Path, label: str, keyfile, max_tries=3) -> tuple[PyKeePass, str | None]:
@@ -1602,6 +1707,7 @@ def run_session(args, screen: Screen) -> str | None:
     for line in merger.log:
         ui.out(f"  • {line}")
     ui.out(s(f"\n  Saved {out_path}  — verified by re-opening it.", "green", "b"))
+    report_compat(ui, chk, out_path)
     ui.out(s("  Entries: ", "b") + ui.counts(n_e))
     ui.out(f"  Groups:  {label_a}: {merger.n_groups_a}   {label_b}: {merger.n_groups_b}   merged: {n_g}")
     bw = offer_slim_copy(ui, out_path, chk, {args.a.resolve(), args.b.resolve(), out_path.resolve()})
