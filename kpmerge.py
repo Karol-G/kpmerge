@@ -289,6 +289,8 @@ class Item:
 class Merger:
     def __init__(self, a: Db, b: Db):
         self.A, self.B = a, b
+        self.n_entries_a, self.n_entries_b = len(a.entries), len(b.entries)
+        self.n_groups_a, self.n_groups_b = len(a.groups), len(b.groups)
         self.items: list[Item] = []
         self.auto_identical = 0
         self.auto_history: list[tuple] = []   # (a_el, b_el) entries with equal content but differing history
@@ -362,6 +364,17 @@ class Merger:
         self.items.extend(entry_items)
         return self.items
 
+    def projected_entries(self) -> int:
+        """Number of entries the merged database will have with the current decisions."""
+        n = self.n_entries_a
+        for it in self.items:
+            d = it.decision or it.suggestion
+            if (it.kind, d) in (("entry_only_b", "i"), ("entry_dup", "k"), ("entry_both", "k")):
+                n += 1
+            elif (it.kind, d) == ("entry_only_a", "d"):
+                n -= 1
+        return n
+
     def _history_keys(self, db, el):
         return sorted((str(t), tuple(sorted(s.items()))) for t, s in db.versions(el))
 
@@ -391,7 +404,7 @@ class Merger:
         sb, secb = B.snapshot(bel)
         ta, tb = A.mtime(ael), B.mtime(bel)
         newer = self._newer(ta, tb)
-        side_name = {"a": f"A ({A.label})", "b": f"B ({B.label})"}
+        side_name = {"a": A.label, "b": B.label}
         diffs = []
         for name in sorted(set(sa) | set(sb), key=field_sort_key):
             va, vb = sa.get(name), sb.get(name)
@@ -407,7 +420,7 @@ class Merger:
             else:
                 sug, why = newer, f"{side_name[newer]} was modified more recently"
                 if ta == tb:
-                    why = "same modification time; defaulting to A"
+                    why = f"same modification time; defaulting to {A.label}"
             diffs.append(FieldDiff(name, va, vb, vbase, has_base, sug, why, name in seca | secb))
         # location (parent group)
         pa, pb = ael.getparent(), bel.getparent()
@@ -423,16 +436,16 @@ class Merger:
         it = Item(kind, ael, bel, fields=diffs, base_time=base_t)
         sides = {d.suggest for d in diffs}
         it.field_choices = {d.name: d.suggest for d in diffs}
-        it.options = {"a": f"keep A ({self.A.label}) version", "b": f"take B ({self.B.label}) version"}
+        it.options = {"a": f"keep {self.A.label}'s version", "b": f"take {self.B.label}'s version"}
         if len(sides) > 1:
             it.options["m"] = "merge: take each field as suggested"
         it.options["f"] = "pick field by field"
         if kind == "entry_both":
-            it.options["k"] = "keep both (B's version is added as a separate entry)"
+            it.options["k"] = f"keep both ({self.B.label}'s version is added as a separate entry)"
         if len(sides) == 1:
             s = sides.pop()
             it.suggestion = s
-            it.reason = f"every differing field favours {'A' if s == 'a' else 'B'}"
+            it.reason = f"every differing field favours {self.A.label if s == 'a' else self.B.label}"
         else:
             it.suggestion = "m"
             it.reason = "the fields favour different sides"
@@ -451,22 +464,22 @@ class Merger:
             if u in B.deleted:
                 dt = B.deleted[u]
                 if t is None or dt is None or dt >= t:
-                    it.suggestion, it.reason = "d", f"it was deleted in B on {fmt_time(dt)}, after its last change in A"
+                    it.suggestion, it.reason = "d", f"it was deleted in {B.label} on {fmt_time(dt)}, after its last change in {A.label}"
                 else:
-                    it.suggestion, it.reason = "k", f"it was deleted in B on {fmt_time(dt)}, but modified in A afterwards"
+                    it.suggestion, it.reason = "k", f"it was deleted in {B.label} on {fmt_time(dt)}, but modified in {A.label} afterwards"
             else:
-                it.suggestion, it.reason = "k", f"it is new in A (no trace of it in B)"
+                it.suggestion, it.reason = "k", f"it is new in {A.label} (no trace of it in {B.label})"
         else:
             u, t = uid(bel), B.mtime(bel)
-            it.options = {"i": f"add the {what} from B", "s": f"skip it (do not add)"}
+            it.options = {"i": f"add the {what} from {B.label}", "s": "skip it (do not add)"}
             if u in A.deleted:
                 dt = A.deleted[u]
                 if t is None or dt is None or dt >= t:
-                    it.suggestion, it.reason = "s", f"it was deleted in A on {fmt_time(dt)}, after its last change in B"
+                    it.suggestion, it.reason = "s", f"it was deleted in {A.label} on {fmt_time(dt)}, after its last change in {B.label}"
                 else:
-                    it.suggestion, it.reason = "i", f"it was deleted in A on {fmt_time(dt)}, but modified in B afterwards"
+                    it.suggestion, it.reason = "i", f"it was deleted in {A.label} on {fmt_time(dt)}, but modified in {B.label} afterwards"
             else:
-                it.suggestion, it.reason = "i", "it is new in B (no trace of it in A)"
+                it.suggestion, it.reason = "i", f"it is new in {B.label} (no trace of it in {A.label})"
         return it
 
     def _dup_item(self, ael, bel):
@@ -474,8 +487,9 @@ class Merger:
         it.fields = self._field_diffs(ael, bel, use_history=False)
         it.fields = [f for f in it.fields if f.name != LOCATION] + \
             [f for f in it.fields if f.name == LOCATION]
-        it.options = {"k": "keep both entries", "a": "keep only A's entry (drop B's)",
-                      "b": "keep only B's entry (delete A's)"}
+        la, lb = self.A.label, self.B.label
+        it.options = {"k": "keep both entries", "a": f"keep only {la}'s entry (drop {lb}'s)",
+                      "b": f"keep only {lb}'s entry (delete {la}'s)"}
         content = [f for f in it.fields if f.name != LOCATION]
         if not content:
             it.suggestion, it.reason = "a", "both entries have identical content"
@@ -502,7 +516,7 @@ class Merger:
                 parent = self._resolve_parent(it.b)
                 parent.append(g)
                 A.refresh()
-                self.log.append(f"added group '{A.path_of_group(g)}' from B")
+                self.log.append(f"added group '{A.path_of_group(g)}' from {self.B.label}")
         for it in groups_both:
             self._apply_both(it)
         for it in entries:
@@ -544,7 +558,7 @@ class Merger:
         a_ok = ra.text and base64.b64decode(ra.text) in A.groups
         if not a_ok and base64.b64decode(rb) in A.groups:
             ra.text = rb
-            self.log.append("adopted B's recycle bin group as recycle bin")
+            self.log.append(f"adopted {B.label}'s recycle bin group as recycle bin")
 
     def _apply_entry(self, it):
         A, B = self.A, self.B
@@ -564,7 +578,7 @@ class Merger:
             if it.decision == "i":
                 e = self.import_el(it.b)
                 self._resolve_parent(it.b).append(e)
-                self.log.append(f"added entry '{A.location(e)}/{A.title(e)}' from B")
+                self.log.append(f"added entry '{A.location(e)}/{A.title(e)}' from {B.label}")
         elif it.kind == "entry_dup":
             if it.decision == "k":
                 self._add_copy_of_b(it.b, rename=False, keep_uuid=True)
@@ -575,7 +589,7 @@ class Merger:
                 self.new_deletions[uid(it.a)] = datetime.now(timezone.utc)
                 e = self.import_el(it.b)
                 self._resolve_parent(it.b).append(e)
-                self.log.append(f"replaced entry '{path}' by B's separately created entry")
+                self.log.append(f"replaced entry '{path}' by {B.label}'s separately created entry")
 
     def _add_copy_of_b(self, bel, rename, keep_uuid=False):
         e = self.import_el(bel)
@@ -589,7 +603,7 @@ class Merger:
                 if s.findtext("Key") == "Title":
                     s.find("Value").text = f"{s.findtext('Value') or ''} [{self.B.label}]"
         self._resolve_parent(bel).append(e)
-        self.log.append(f"added entry '{self.A.location(e)}/{self.A.title(e)}' from B as separate entry")
+        self.log.append(f"added entry '{self.A.location(e)}/{self.A.title(e)}' from {self.B.label} as separate entry")
 
     def _apply_both(self, it):
         """Apply a/b/m/f decision on an element existing in both databases."""
@@ -639,7 +653,7 @@ class Merger:
             if LOCATION in take_b:
                 dest = self._resolve_parent(it.b)
                 if dest is target or self._is_descendant(dest, target):
-                    self.log.append(f"could not move '{label}' into its own subgroup; kept A's location")
+                    self.log.append(f"could not move '{label}' into its own subgroup; kept {A.label}'s location")
                 else:
                     target.getparent().remove(target)
                     dest.append(target)
@@ -656,7 +670,7 @@ class Merger:
         it.a = target
         if take_b:
             self.log.append(f"updated {'entry' if is_entry else 'group'} '{label}' "
-                            f"(from B: {', '.join(field_label(n) for n in take_b)})")
+                            f"(from {B.label}: {', '.join(field_label(n) for n in take_b)})")
 
     def _is_descendant(self, el, ancestor):
         p = el.getparent()
@@ -1036,13 +1050,13 @@ class Style:
 
 class UI:
     KIND_TITLE = {
-        "entry_both": "Entry differs between A and B",
-        "entry_only_a": "Entry exists only in A",
-        "entry_only_b": "Entry exists only in B",
-        "entry_dup": "Possible duplicate: same title & username, created separately in A and B",
-        "group_both": "Group differs between A and B",
-        "group_only_a": "Group exists only in A",
-        "group_only_b": "Group exists only in B",
+        "entry_both": "Entry differs between {a} and {b}",
+        "entry_only_a": "Entry exists only in {a}",
+        "entry_only_b": "Entry exists only in {b}",
+        "entry_dup": "Possible duplicate: same title & username, created separately in {a} and {b}",
+        "group_both": "Group differs between {a} and {b}",
+        "group_only_a": "Group exists only in {a}",
+        "group_only_b": "Group exists only in {b}",
     }
 
     def __init__(self, merger: Merger | None, color: bool, screen: Screen | None = None):
@@ -1110,12 +1124,19 @@ class UI:
                 s(f"  ({len(v)} chars, 'r' reveals)", "dim")
         lines = v.split("\n")
         if len(lines) > 1:
-            pad = "\n" + " " * 12
-            return pad.join(s(l, color) if color else l for l in lines)
+            indent = "\n" + " " * (6 + max(len(self.A.label), len(self.B.label), 6) + 2)
+            return indent.join(s(l, color) if color else l for l in lines)
         return s(v, color) if color else v
 
     def side(self, x):
-        return f"A ({self.A.label})" if x == "a" else f"B ({self.B.label})"
+        return self.A.label if x == "a" else self.B.label
+
+    def tag(self, x, color=True):
+        """Column label for value lines ('computer:', 'phone:', 'common:'), padded to equal width."""
+        w = max(len(self.A.label), len(self.B.label), 6) + 2
+        text = {"a": self.A.label, "b": self.B.label}.get(x, x) + ":"
+        col = {"a": "red", "b": "green"}.get(x, "dim")
+        return pad(self.s(text, col) if color else text, w)
 
     def print_field_diff(self, f: FieldDiff, show_suggest=True):
         s = self.s
@@ -1125,11 +1146,11 @@ class UI:
         self.out(head)
         multi = any(v and "\n" in v for v in (f.a, f.b)) and not (f.secret and not self.reveal)
         if f.has_base:
-            self.out(f"      {s('common:', 'dim')} {self.val(f.base, f.secret)}")
-        self.out(f"      {s('A:', 'red')}      {self.val(f.a, f.secret)}")
-        self.out(f"      {s('B:', 'green')}      {self.val(f.b, f.secret)}")
+            self.out(f"      {self.tag('common')}{self.val(f.base, f.secret)}")
+        self.out(f"      {self.tag('a')}{self.val(f.a, f.secret)}")
+        self.out(f"      {self.tag('b')}{self.val(f.b, f.secret)}")
         if multi and f.a and f.b:
-            self.out(f"      {s('line diff A → B:', 'dim')}")
+            self.out(f"      {s(f'line diff {self.A.label} → {self.B.label}:', 'dim')}")
             for line in difflib.unified_diff((f.a or "").split("\n"), (f.b or "").split("\n"), lineterm="", n=1):
                 if line.startswith(("---", "+++")):
                     continue
@@ -1150,7 +1171,7 @@ class UI:
                          fmt_time(B.time(it.b, "LocationChanged"))))
         if not it.is_group:
             rows.append(("History versions", str(len(A.history(it.a))), str(len(B.history(it.b)))))
-        self.out("  " + pad("", 20) + pad(s("A: " + A.label, "red", "b"), 42) + s("B: " + B.label, "green", "b"))
+        self.out("  " + pad("", 20) + pad(s(A.label, "red", "b"), 42) + s(B.label, "green", "b"))
         for name, va, vb in rows:
             self.out("  " + pad(s(name, "dim"), 20) + pad(va, 42) + vb)
         if it.kind == "entry_both":
@@ -1174,11 +1195,11 @@ class UI:
         A, B, s = self.A, self.B, self.s
         self.out()
         self.out(s("━" * 100, "blue"))
-        self.out(s(f" [{idx}/{total}] {self.KIND_TITLE[it.kind]}", "b", "blue"))
+        self.out(s(f" [{idx}/{total}] {self.KIND_TITLE[it.kind].format(a=A.label, b=B.label)}", "b", "blue"))
         self.out(s("━" * 100, "blue"))
         if it.kind in ("entry_both", "group_both", "entry_dup"):
             what = "Group" if it.is_group else "Entry"
-            self.out(f"  {what}: {s(A.title(it.a), 'b')}   in A: {A.location(it.a)}   in B: {B.location(it.b)}")
+            self.out(f"  {what}: {s(A.title(it.a), 'b')}   in {A.label}: {A.location(it.a)}   in {B.label}: {B.location(it.b)}")
             self.out()
             self.times_table(it)
             self.out()
@@ -1190,9 +1211,9 @@ class UI:
                 self.print_field_diff(f, show_suggest=it.kind != "entry_dup")
             if it.kind == "entry_dup":
                 self.out()
-                self.out(f"  {s('A entry:', 'red', 'b')}")
+                self.out(f"  {s(A.label + ' entry:', 'red', 'b')}")
                 self.print_full(A, it.a, "red")
-                self.out(f"  {s('B entry:', 'green', 'b')}")
+                self.out(f"  {s(B.label + ' entry:', 'green', 'b')}")
                 self.print_full(B, it.b, "green")
         else:
             db, el, other = (A, it.a, B) if it.a is not None else (B, it.b, A)
@@ -1205,7 +1226,7 @@ class UI:
                 self.out(f"  contains {n_e} entries and {n_g} subgroups (in {db.label})")
             self.print_full(db, el, None)
             if uid(el) in other.deleted:
-                self.out(s(f"  Deleted in {'B' if other is B else 'A'} ({other.label}) on "
+                self.out(s(f"  Deleted in {other.label} on "
                            f"{fmt_time(other.deleted[uid(el)])}", "magenta"))
         if it.note:
             self.out(s(f"  Note: {it.note}", "dim"))
@@ -1259,12 +1280,13 @@ class UI:
         s = self.s
         choices = {}
         for n, f in enumerate(it.fields, 1):
-            self.out(s(f"  Pick a side per field ({n}/{len(it.fields)}) — [a]/[b], Enter = suggestion, "
-                       f"[c] cancel", "b"))
+            self.out(s(f"  Pick a side per field ({n}/{len(it.fields)}) — [a] {self.A.label} / [b] {self.B.label}, "
+                       f"Enter = suggestion, [c] cancel", "b"))
             self.out()
             self.print_field_diff(f)
             while True:
-                ans = self.ask(f"    {field_label(f.name)} [{f.suggest}]: ").lower() or f.suggest
+                ans = self.ask(f"    {field_label(f.name)}: [a] {self.A.label} / [b] {self.B.label} "
+                               f"[{f.suggest}]: ").lower() or f.suggest
                 if ans == "c":
                     return False
                 if ans in ("a", "b"):
@@ -1288,24 +1310,24 @@ class UI:
         d = it.decision
         if it.kind in ("entry_both", "group_both"):
             if d == "a":
-                return f"= {name}: keep A's version" + ("" if it.is_group else " (B's version goes to history)")
+                return f"= {name}: keep {A.label}'s version" + ("" if it.is_group else f" ({B.label}'s version goes to history)")
             if d == "b":
-                return f"~ {name}: take B's version ({', '.join(field_label(f.name) for f in it.fields)})"
+                return f"~ {name}: take {B.label}'s version ({', '.join(field_label(f.name) for f in it.fields)})"
             if d == "k":
-                return f"+ {name}: keep both (B's version added as '{B.title(it.b)} [{B.label}]')"
+                return f"+ {name}: keep both ({B.label}'s version added as '{B.title(it.b)} [{B.label}]')"
             ch = it.field_choices
             fa = [field_label(n) for n, v in ch.items() if v == "a"]
             fb = [field_label(n) for n, v in ch.items() if v == "b"]
-            return f"~ {name}: merge — from A: {', '.join(fa) or '-'}; from B: {', '.join(fb) or '-'}"
+            return f"~ {name}: merge — from {A.label}: {', '.join(fa) or '-'}; from {B.label}: {', '.join(fb) or '-'}"
         if it.kind == "entry_dup":
             return {"k": f"+ {name}: keep both duplicates",
-                    "a": f"= {name}: keep A's entry, drop B's",
-                    "b": f"~ {name}: replace A's entry by B's"}[d]
+                    "a": f"= {name}: keep {A.label}'s entry, drop {B.label}'s",
+                    "b": f"~ {name}: replace {A.label}'s entry by {B.label}'s"}[d]
         what = "group" if it.is_group else "entry"
-        return {"k": f"= {name}: keep {what} (only in A)",
+        return {"k": f"= {name}: keep {what} (only in {A.label})",
                 "d": f"- {name}: delete {what}",
-                "i": f"+ {name}: add {what} from B",
-                "s": f"= {name}: skip {what} from B"}[d]
+                "i": f"+ {name}: add {what} from {B.label}",
+                "s": f"= {name}: skip {what} from {B.label}"}[d]
 
     def summary(self):
         s = self.s
@@ -1313,13 +1335,15 @@ class UI:
         self.out(s("═" * 100, "magenta"))
         self.out(s(" Summary of the merge", "b", "magenta"))
         self.out(s("═" * 100, "magenta"))
-        self.out(f"  Base (format, settings, credentials default): A = {self.A.path}")
+        self.out(f"  Base (file format, settings, default credentials): {self.A.label} = {self.A.path}")
         if not self.m.items:
             self.out("  No differences that need a decision.")
         for n, it in enumerate(self.m.items, 1):
             line = self.describe(it)
             col = {"+": "green", "-": "red", "~": "yellow", "=": None}[line[0]]
-            sug = "" if it.decision == it.suggestion else s("  (differs from suggestion)", "magenta")
+            same = it.decision == it.suggestion or (
+                it.decision == "f" and it.field_choices == {f.name: f.suggest for f in it.fields})
+            sug = "" if same else s("  (differs from suggestion)", "magenta")
             self.out(f"  {n:>3}. " + (s(line, col) if col else line) + sug)
         self.out()
         self.out(f"  Automatic: {self.m.auto_identical} entries identical in both"
@@ -1327,7 +1351,14 @@ class UI:
                     if self.m.auto_history else ""))
         n_del = len(set(self.B.deleted) - set(self.A.deleted))
         if n_del:
-            self.out(f"  Deletion records from B carried over: {n_del}")
+            self.out(f"  Deletion records from {self.B.label} carried over: {n_del}")
+        self.out()
+        self.out(self.s("  Entries: ", "b") + self.counts(self.m.projected_entries(), projected=True))
+
+    def counts(self, merged: int, projected=False) -> str:
+        m = self.m
+        return (f"{self.A.label}: {m.n_entries_a}   {self.B.label}: {m.n_entries_b}   "
+                f"merged: {merged}{' (expected)' if projected else ''}")
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -1368,8 +1399,8 @@ def main(argv=None):
     p.add_argument("-o", "--output", type=Path, help="merged output file (default: <A>_merged.kdbx)")
     p.add_argument("--keyfile-a", type=Path)
     p.add_argument("--keyfile-b", type=Path)
-    p.add_argument("--label-a", help="short name for A shown in the UI (default: file name)")
-    p.add_argument("--label-b", help="short name for B shown in the UI (default: file name)")
+    p.add_argument("--label-a", help="name for A used throughout the UI, e.g. computer (default: file name)")
+    p.add_argument("--label-b", help="name for B used throughout the UI, e.g. phone (default: file name)")
     p.add_argument("--no-color", action="store_true")
     args = p.parse_args(argv)
 
@@ -1422,15 +1453,15 @@ def run_session(args, screen: Screen) -> str | None:
     color = not args.no_color and "NO_COLOR" not in os.environ
 
     print("kpmerge — running on a private screen; it is cleared when the program ends.\n")
-    kp_a, pw_a = open_db(args.a, f"A [{label_a}]", args.keyfile_a)
-    kp_b, pw_b = open_db(args.b, f"B [{label_b}]", args.keyfile_b)
+    kp_a, pw_a = open_db(args.a, label_a, args.keyfile_a)
+    kp_b, pw_b = open_db(args.b, label_b, args.keyfile_b)
     A, B = Db(kp_a, label_a, args.a), Db(kp_b, label_b, args.b)
     merger = Merger(A, B)
     merger.plan()
     ui = UI(merger, color, screen)
     s = ui.s
-    ui.out(f"A: {args.a}  ({len(A.entries)} entries, {len(A.groups)} groups, KDBX {kp_a.version[0]}.{kp_a.version[1]})")
-    ui.out(f"B: {args.b}  ({len(B.entries)} entries, {len(B.groups)} groups, KDBX {kp_b.version[0]}.{kp_b.version[1]})")
+    ui.out(f"{label_a}: {args.a}  ({len(A.entries)} entries, {len(A.groups)} groups, KDBX {kp_a.version[0]}.{kp_a.version[1]})")
+    ui.out(f"{label_b}: {args.b}  ({len(B.entries)} entries, {len(B.groups)} groups, KDBX {kp_b.version[0]}.{kp_b.version[1]})")
     ui.out(f"{merger.auto_identical} entries are identical. {len(merger.items)} difference(s) need a decision.")
     ui.out()
     ui.ask("Press Enter to start... ")
@@ -1456,7 +1487,8 @@ def run_session(args, screen: Screen) -> str | None:
             break
 
     # credentials of output
-    ui.out("  Credentials for the merged file: [a] same as A (default)  [b] same as B  [n] new password")
+    ui.out(f"  Credentials for the merged file: [a] same as {label_a} (default)  [b] same as {label_b}  "
+           f"[n] new password")
     ans = ui.ask("  Choice [a]: ").lower() or "a"
     if ans == "b":
         kp_a.password, kp_a.keyfile = (pw_b or None), (str(args.keyfile_b) if args.keyfile_b else None)
@@ -1489,12 +1521,14 @@ def run_session(args, screen: Screen) -> str | None:
     n_g = len(chk.groups)
     for line in merger.log:
         ui.out(f"  • {line}")
-    ui.out(s(f"\n  Saved {out_path}  — verified: re-opened with {n_e} entries in {n_g} groups.", "green", "b"))
+    ui.out(s(f"\n  Saved {out_path}  — verified by re-opening it.", "green", "b"))
+    ui.out(s("  Entries: ", "b") + ui.counts(n_e))
+    ui.out(f"  Groups:  {label_a}: {merger.n_groups_a}   {label_b}: {merger.n_groups_b}   merged: {n_g}")
     ui.out()
     ui.ask("  Press Enter to exit (this screen will be cleared)... ")
     note = "a .bak copy of the overwritten input was made" if overwrite_input else "input files not modified"
-    return (f"Merged database written to {out_path} ({n_e} entries, {n_g} groups, "
-            f"{len(merger.items)} decisions applied; {note}).")
+    return (f"Merged database written to {out_path} ({len(merger.items)} decisions applied; {note}).\n"
+            f"Entries: {ui.counts(n_e)}")
 
 
 if __name__ == "__main__":

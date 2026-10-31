@@ -21,6 +21,11 @@ session logging, or running it through an assistant/IDE shell that captures outp
 
 ## How it works
 
+A and B below mean the first and second file. In the UI, both are always called by their labels
+(`--label-a`/`--label-b`, default: the file names), e.g. "keep computer's version" or "take
+phone's version". The summary before writing and the final message show the entry counts of both
+inputs and of the merged database.
+
 * Entries and groups are matched by their KeePass UUID (identical in both copies).
 * Every difference is shown one by one, with the differing fields, the creation, modification
   and location-change times of both sides, and a suggestion. Press Enter to take the suggestion.

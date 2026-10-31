@@ -38,10 +38,13 @@ def merge(d, decisions=None, field_choices=None):
         if field_choices and title in field_choices:
             it.decision = "f"
             it.field_choices = field_choices[title]
+    projected = m.projected_entries()
     m.apply()
     out = d / "merged.kdbx"
     kpmerge.save_db(m.A.kp, out)
-    return PyKeePass(str(out), password="passA"), m
+    kp = PyKeePass(str(out), password="passA")
+    assert projected == len([e for e in kp.entries if not e.is_a_history_entry])  # summary count is exact
+    return kp, m
 
 
 def find(kp, title, **kw):
@@ -185,19 +188,21 @@ def test_cli_end_to_end(dbs):
     pexpect = pytest.importorskip("pexpect")
     out = dbs / "cli_out.kdbx"
     c = pexpect.spawn(sys.executable, [str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx"),
-                                       "-o", str(out), "--no-color"], encoding="utf-8", timeout=30, dimensions=(200, 160))
+                                       "-o", str(out), "--no-color", "--label-a", "laptop", "--label-b", "mobile"],
+                      encoding="utf-8", timeout=30, dimensions=(200, 160))
     log = io.StringIO()
     c.logfile_read = log
-    c.expect("Password for A")
+    c.expect("Password for laptop")
     c.sendline("wrong")
     c.expect("Wrong password")
-    c.expect("Password for A")
+    c.expect("Password for laptop")
     c.sendline("passA")
-    c.expect("Password for B")
+    c.expect("Password for mobile")
     c.sendline("passB")
     c.expect("Press Enter")
     c.sendline("")
-    c.expect(r"\[1/15\]")
+    c.expect(r"\[1/15\] Group differs between laptop and mobile")
+    c.expect("keep laptop's version")
     c.expect(r"Choice \[a\]: ")
     c.sendline("b")                       # group: take B's name "Email"
     c.expect(r"\[2/15\]")
@@ -211,6 +216,7 @@ def test_cli_end_to_end(dbs):
     c.expect(r"\[y/N\]: ")
     c.sendline("y")
     c.expect("Summary of the merge")
+    c.expect(r"Entries: laptop: 13   mobile: 13   merged: 15 \(expected\)")
     c.expect("Choice: ")
     c.sendline("e 4")                     # revisit Bank
     c.expect(r"Choice \[b\]: ")
@@ -229,6 +235,7 @@ def test_cli_end_to_end(dbs):
     c.expect("Output file")
     c.sendline("")
     c.expect("verified")
+    c.expect(r"Entries: laptop: 13   mobile: 13   merged: 15")
     c.expect("Press Enter to exit")
     c.sendline("")
     c.expect(pexpect.EOF)
