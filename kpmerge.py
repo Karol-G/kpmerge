@@ -929,6 +929,86 @@ def compact_binaries(kp: PyKeePass) -> int:
     return len(data) - len(keep)
 
 
+def make_slim_copy(src: Path, dst: Path, password, keyfile, drop_attachments: bool) -> dict:
+    """Write a slimmed copy of src for importing into other password managers (e.g. Bitwarden).
+
+    Keeps every live entry with its fields, but drops what importers ignore and what makes the file
+    large: entry history, custom icons, the recycle bin and its entries, deletion records and,
+    optionally, attachments. The copy uses the same credentials as src. Returns statistics.
+    """
+    kp = PyKeePass(str(src), password=password, keyfile=keyfile)
+    root = kp.tree.getroot()
+    meta, tree_root = root.find("Meta"), root.find("Root")
+    st = {"history": 0, "recycled": 0, "icons": 0, "attachments": 0}
+    for h in list(tree_root.iter("History")):
+        st["history"] += len(h.findall("Entry"))
+        h.getparent().remove(h)
+    rb = meta.find("RecycleBinUUID")
+    if rb is not None and rb.text:
+        for g in list(tree_root.iter("Group")):
+            if g.findtext("UUID") == rb.text and g is not tree_root.find("Group"):
+                st["recycled"] = len(list(g.iter("Entry")))
+                g.getparent().remove(g)
+                break
+        rb.text = base64.b64encode(bytes(16)).decode()
+    icons = meta.find("CustomIcons")
+    if icons is not None:
+        st["icons"] = len(icons.findall("Icon"))
+        for i in list(icons):
+            icons.remove(i)
+    for c in list(tree_root.iter("CustomIconUUID")):
+        c.getparent().remove(c)
+    if drop_attachments:
+        for e in list(tree_root.iter("Entry")):
+            bins = e.findall("Binary")
+            st["attachments"] += len(bins)
+            for b in bins:
+                e.remove(b)
+    do = tree_root.find("DeletedObjects")
+    if do is not None:
+        for d in list(do):
+            do.remove(d)
+    compact_binaries(kp)
+    save_db(kp, dst)
+    chk = PyKeePass(str(dst), password=password, keyfile=keyfile)
+    st["entries"] = len([e for e in chk.entries if not e.is_a_history_entry])
+    st["size"] = dst.stat().st_size
+    return st
+
+
+def offer_slim_copy(ui, out_path: Path, kp, protected_paths) -> str | None:
+    """Ask whether to also save a slimmed copy for Bitwarden; returns a content-free status line."""
+    ui.out()
+    ui.out("  Optionally, an additional slimmed copy can be saved for importing into Bitwarden: all entries")
+    ui.out("  and their fields, but no history, custom icons, recycle bin (trashed entries), deletion records")
+    ui.out("  and, if you want, no attachments. Same password as the merged file; the merged file is unchanged.")
+    if ui.ask("  Save a slimmed Bitwarden copy too? [y/N]: ").lower() != "y":
+        return None
+    path = out_path.with_name(f"{out_path.stem}_bitwarden.kdbx")
+    ans = ui.ask(f"  Bitwarden copy file [{path}]: ")
+    if ans:
+        path = Path(ans).expanduser()
+    if path.resolve() in protected_paths:
+        ui.out(ui.s("  That is an input or the merged file; not writing the Bitwarden copy.", "red"))
+        return None
+    if path.exists() and ui.ask(f"  {path} exists. Overwrite? [y/N]: ").lower() != "y":
+        return None
+    att = [(e, a) for e in kp.entries if not e.is_a_history_entry for a in e.attachments]
+    drop = True
+    if att:
+        n_ent = len({id(e._element) for e, _ in att})
+        size = sum(len(a.data) for _, a in att)
+        drop = ui.ask(f"  Remove attachments from the Bitwarden copy ({len(att)} attachment(s) in {n_ent} "
+                      f"entries, {human(size)})? [Y/n]: ").lower() != "n"
+    st = make_slim_copy(out_path, path, kp.password, kp.keyfile, drop)
+    ui.out(ui.s(f"  Saved Bitwarden copy {path}: {human(st['size'])} "
+                f"(merged file: {human(out_path.stat().st_size)}) — verified by re-opening it.", "green", "b"))
+    ui.out(f"  {st['entries']} entries; removed: {st['history']} history versions, {st['icons']} custom icons, "
+           f"{st['recycled']} entries in the recycle bin"
+           + (f", {st['attachments']} attachments" if drop else ""))
+    return f"Bitwarden copy written to {path} ({human(st['size'])}, {st['entries']} entries)."
+
+
 def human(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
@@ -1524,11 +1604,12 @@ def run_session(args, screen: Screen) -> str | None:
     ui.out(s(f"\n  Saved {out_path}  — verified by re-opening it.", "green", "b"))
     ui.out(s("  Entries: ", "b") + ui.counts(n_e))
     ui.out(f"  Groups:  {label_a}: {merger.n_groups_a}   {label_b}: {merger.n_groups_b}   merged: {n_g}")
+    bw = offer_slim_copy(ui, out_path, chk, {args.a.resolve(), args.b.resolve(), out_path.resolve()})
     ui.out()
     ui.ask("  Press Enter to exit (this screen will be cleared)... ")
     note = "a .bak copy of the overwritten input was made" if overwrite_input else "input files not modified"
     return (f"Merged database written to {out_path} ({len(merger.items)} decisions applied; {note}).\n"
-            f"Entries: {ui.counts(n_e)}")
+            f"Entries: {ui.counts(n_e)}" + (f"\n{bw}" if bw else ""))
 
 
 if __name__ == "__main__":

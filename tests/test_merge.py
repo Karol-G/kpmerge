@@ -236,11 +236,23 @@ def test_cli_end_to_end(dbs):
     c.sendline("")
     c.expect("verified")
     c.expect(r"Entries: laptop: 13   mobile: 13   merged: 15")
+    c.expect(r"Save a slimmed Bitwarden copy too\? \[y/N\]: ")
+    c.sendline("y")
+    c.expect("Bitwarden copy file")
+    c.sendline("")
+    c.expect(r"Remove attachments from the Bitwarden copy .*\[Y/n\]: ")
+    c.sendline("")
+    c.expect("Saved Bitwarden copy")
     c.expect("Press Enter to exit")
     c.sendline("")
     c.expect(pexpect.EOF)
     assert_nothing_leaks(log.getvalue())
     assert "Merged database written to" in log.getvalue().rsplit(kpmerge.Screen.LEAVE, 1)[1]
+    assert "Bitwarden copy written to" in log.getvalue().rsplit(kpmerge.Screen.LEAVE, 1)[1]
+    bw = PyKeePass(str(out.with_name("cli_out_bitwarden.kdbx")), password="newpw")
+    live = [e for e in bw.entries if not e.is_a_history_entry]
+    assert len(live) == 14                      # Shop sits in the recycle bin -> not exported
+    assert not any(e.history or e.attachments for e in live)
     kp = PyKeePass(str(out), password="newpw")
     assert kp.find_groups(name="Email", first=True) is not None
     assert one(kp, "Bank").password == "bank-A-new"

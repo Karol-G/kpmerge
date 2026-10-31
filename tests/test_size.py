@@ -105,3 +105,31 @@ def test_merged_size_does_not_add_up(tmp_path):
             assert e.attachments[0].data and len(e.attachments[0].data) == 30_000
     assert kp.find_entries(title="site3", first=True).notes == "edited on computer"
     assert kp.find_entries(title="site7", first=True).url == "https://changed.example"
+
+
+def test_slim_bitwarden_copy(tmp_path):
+    src, dst = tmp_path / "full.kdbx", tmp_path / "bw.kdbx"
+    build_base(src)
+    kp = PyKeePass(str(src), password="pw")
+    kp.trash_entry(kp.find_entries(title="site0", first=True))
+    kp.save()
+    full = PyKeePass(str(src), password="pw")
+    st = kpmerge.make_slim_copy(src, dst, "pw", None, drop_attachments=True)
+    assert st["entries"] == 39 and st["recycled"] == 1 and st["icons"] == 20
+    assert st["history"] == 40 * 8 and st["attachments"] == 39
+    assert os.path.getsize(dst) < 0.2 * os.path.getsize(src)
+    bw = PyKeePass(str(dst), password="pw")
+    live = [e for e in bw.entries if not e.is_a_history_entry]
+    assert len(live) == 39 and not any(e.history for e in live) and not any(e.attachments for e in live)
+    assert len(bw.binaries) == 0 and not bw.tree.getroot().findall("Meta/CustomIcons/Icon")
+    assert bw.find_entries(title="site5", first=True).password == "pw5-8"     # fields intact
+    assert full.find_entries(title="site5", first=True).history                 # source untouched
+    # keeping attachments
+    st = kpmerge.make_slim_copy(src, dst, "pw", None, drop_attachments=False)
+    bw = PyKeePass(str(dst), password="pw")
+    assert bw.find_entries(title="site5", first=True).attachments[0].data.__len__() == 30_000
+    assert len(bw.binaries) == 39
+    if shutil.which("keepassxc-cli"):
+        import subprocess
+        r = subprocess.run(["keepassxc-cli", "ls", "-R", str(dst)], input=b"pw\n", capture_output=True)
+        assert r.returncode == 0 and b"site5" in r.stdout, r.stderr

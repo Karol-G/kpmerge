@@ -53,6 +53,10 @@ inputs and of the merged database.
   time count as the same version, as in KeePass's own sync. History is trimmed to the database's
   limits (`HistoryMaxItems`/`HistoryMaxSize`, default 10 versions / 6 MB per entry). Identical
   custom icons are reused, and attachment data that nothing references is dropped.
+* After saving, you can also save a **slimmed copy for importing into Bitwarden**
+  (`<output>_bitwarden.kdbx`, same password). It keeps all entries with their fields, but drops
+  entry history, custom icons, the recycle bin and its entries, deletion records and, if you
+  choose, attachments. The merged database itself stays complete.
 * `python kpmerge.py --stats FILE [FILE]` prints a size breakdown: entries, history, attachments,
   icons. It shows only aggregate numbers, no content.
 * A is the base: file format (KDBX 3.1 or 4), encryption settings and database metadata come from A.
