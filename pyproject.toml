@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kpmerge"
+description = "Interactively merge two out-of-sync KeePass 2 (.kdbx) databases in the terminal"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Karol Gotkowski", email = "KarolGotkowski@gmx.de" }]
+keywords = ["keepass", "keepassxc", "kdbx", "password-manager", "merge", "sync", "bitwarden"]
+classifiers = [
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+]
+dependencies = ["pykeepass>=4.1,<5", "lxml"]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "pytest-xdist", "pexpect", "ruff"]
+
+[project.scripts]
+kpmerge = "kpmerge:main"
+
+[project.urls]
+Homepage = "https://github.com/Karol-G/kpmerge"
+Issues = "https://github.com/Karol-G/kpmerge/issues"
+
+[tool.setuptools]
+py-modules = ["kpmerge"]
+
+[tool.setuptools.dynamic]
+version = { attr = "kpmerge.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 130
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

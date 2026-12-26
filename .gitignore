@@ -1,5 +1,14 @@
+# never commit databases or key files
+*.kdbx
+*.kdbx.bak*
+*.key
+*.keyx
 testdata/
-*_merged.kdbx
-*.kdbx.bak
+
 __pycache__/
 .pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+build/
+dist/
