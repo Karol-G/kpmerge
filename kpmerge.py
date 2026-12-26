@@ -2,7 +2,7 @@
 """kpmerge - interactively merge two out-of-sync KeePass 2 (.kdbx) databases.
 
 Usage:
-    python kpmerge.py A.kdbx B.kdbx [-o merged.kdbx] [--label-a computer --label-b phone]
+    kpmerge A.kdbx B.kdbx [-o merged.kdbx] [--label-a computer --label-b phone]
 
 Both databases are opened read-only (they are never written to unless you explicitly
 choose one of them as output path). Entries and groups are matched by their KeePass
@@ -38,6 +38,8 @@ from pathlib import Path
 from lxml import etree
 from pykeepass import PyKeePass
 from pykeepass.exceptions import CredentialsError
+
+__version__ = "1.0.0"
 
 TIME_TAGS = {"CreationTime", "LastModificationTime", "LastAccessTime", "ExpiryTime",
              "LocationChanged", "DeletionTime"}
@@ -664,10 +666,12 @@ class Merger:
                     if t is not None and lc_b:
                         t.text = A.encode_time(B.decode_time(lc_b))
         if is_entry:
-            extra = self._import_versions(it.b, include_current=(choices and any(s == "a" for s in choices.values())) or not take_b)
+            losers = []     # current versions that were not (completely) taken
+            if not take_b or any(s == "a" for s in choices.values()):
+                losers.append(self._strip_history(self.import_el(it.b)))
             if take_b:
-                extra.append(old_a_current)
-            self._merge_history(target, extra)
+                losers.append(old_a_current)
+            self._merge_history(target, self._import_versions(it.b, include_current=False), losers)
         A.refresh()
         it.a = target
         if take_b:
@@ -694,11 +698,13 @@ class Merger:
             out.append(self._strip_history(self.import_el(bel)))
         return out
 
-    def _merge_history(self, target, extra):
+    def _merge_history(self, target, extra, losers=()):
         """Union of target's history and extra versions, sorted, limited like KeePass does.
 
         As in KeePass's own synchronisation, versions with the same modification time are the same
         version (apps differ in trivia such as storing empty fields), so only the first is kept.
+        The exception are `losers`, the current versions the user decided against: they are kept
+        whenever their content differs, even if both sides were modified in the same second.
         """
         A = self.A
         h = target.find("History")
@@ -711,6 +717,11 @@ class Merger:
                 continue
             seen.add(k)
             merged.append(e)
+        for e in losers:
+            k = self._version_key(e)
+            same_time = [v for v in [target] + merged if self._version_key(v) == k]
+            if all(A.snapshot(v)[0] != A.snapshot(e)[0] for v in same_time):
+                merged.append(e)
         merged.sort(key=lambda e: A.mtime(e) or datetime.min.replace(tzinfo=timezone.utc))
         if h is None:
             if not merged:
@@ -939,7 +950,7 @@ def report_compat(ui, kp: PyKeePass, path: Path) -> None:
         ui.out(ui.s(f"  WARNING: strict readers (e.g. Bitwarden) may reject {path.name}: {'; '.join(probs)}",
                     "red", "b"))
     else:
-        ui.out(f"  Format check passed (dates, flags, IDs as strict KDBX readers such as Bitwarden expect).")
+        ui.out("  Format check passed (dates, flags, IDs as strict KDBX readers such as Bitwarden expect).")
     if size > BITWARDEN_MAX_BYTES:
         ui.out(ui.s(f"  Note: {path.name} is {human(size)}, above Bitwarden's import limit of "
                     f"{human(BITWARDEN_MAX_BYTES)}; use the slimmed Bitwarden copy for importing.", "yellow"))
@@ -1086,9 +1097,14 @@ def db_stats(kp: PyKeePass, path: Path) -> list[str]:
     ]
 
 
-def stats_main(paths: list[Path]) -> int:
-    for path in paths:
-        kp, _ = open_db(path, "", None)
+def stats_main(files) -> int:
+    for path, keyfile in files:
+        if path is None:
+            continue
+        try:
+            kp, _ = open_db(path, "", keyfile)
+        except KeyboardInterrupt:
+            return 1
         print("\n".join(db_stats(kp, path)))
     return 0
 
@@ -1119,8 +1135,9 @@ class Screen:
         self._write(self.ENTER)
         self.active = True
         atexit.register(self.leave)
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, self._on_signal)
+        for name in ("SIGTERM", "SIGHUP"):         # Windows has no SIGHUP
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), self._on_signal)
 
     def _on_signal(self, signum, frame):
         raise SystemExit(128 + signum)
@@ -1224,7 +1241,7 @@ class UI:
         lines = v.split("\n")
         if len(lines) > 1:
             indent = "\n" + " " * (6 + max(len(self.A.label), len(self.B.label), 6) + 2)
-            return indent.join(s(l, color) if color else l for l in lines)
+            return indent.join(s(x, color) if color else x for x in lines)
         return s(v, color) if color else v
 
     def side(self, x):
@@ -1526,7 +1543,6 @@ def strict_problems(kp: PyKeePass) -> list[str]:
     """Check the rules strict KDBX readers enforce (modelled on the Rust `keepass` crate Bitwarden uses).
 
     Returns content-free problem descriptions; an empty list means the file should import."""
-    v4 = kp.version >= (4, 0)
     probs = []
     root = kp.tree.getroot()
     bad_times = 0
@@ -1573,8 +1589,40 @@ def open_db(path: Path, label: str, keyfile, max_tries=3) -> tuple[PyKeePass, st
     raise KeyboardInterrupt
 
 
+def backup_path(path: Path) -> Path:
+    """First unused name of the form X.kdbx.bak, X.kdbx.bak2, ... (never overwrites an older backup)."""
+    n, bak = 1, path.with_name(path.name + ".bak")
+    while bak.exists():
+        n += 1
+        bak = path.with_name(f"{path.name}.bak{n}")
+    return bak
+
+
+def choose_output(ui, default: Path, inputs) -> tuple[Path, bool]:
+    """Ask for the output file until it is usable; returns (path, whether it is one of the inputs)."""
+    while True:
+        ans = ui.ask(f"  Output file [{default}]: ")
+        path = Path(ans).expanduser() if ans else default
+        if path.is_dir():
+            ui.flash = f"  {path} is a directory; please enter a file name."
+        elif not path.parent.is_dir():
+            ui.flash = f"  The directory {path.parent} does not exist."
+        elif not os.access(path.parent, os.W_OK):
+            ui.flash = f"  No permission to write to {path.parent}."
+        elif path.resolve() in inputs:
+            if ui.ask(f"  {path} is one of the INPUT files. Overwrite it (a backup copy is made)? "
+                      f"Type 'yes': ") == "yes":
+                return path, True
+            ui.flash = "  Not overwritten. Enter another output file (Ctrl-C quits without saving)."
+        elif not path.exists() or ui.ask(f"  {path} exists. Overwrite? [y/N]: ").lower() == "y":
+            return path, False
+        else:
+            ui.flash = "  Not overwritten. Enter another output file (Ctrl-C quits without saving)."
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
+        prog="kpmerge",
         description="Interactively merge two out-of-sync KeePass 2 databases. Runs on a private terminal "
                     "screen: nothing from the databases is left in the terminal scrollback.")
     p.add_argument("a", type=Path, help="database A (e.g. computer copy) - used as base for format/settings")
@@ -1582,33 +1630,37 @@ def main(argv=None):
     p.add_argument("--stats", action="store_true",
                    help="only print a size breakdown (aggregate numbers, no content) of the given file(s)")
     p.add_argument("-o", "--output", type=Path, help="merged output file (default: <A>_merged.kdbx)")
-    p.add_argument("--keyfile-a", type=Path)
-    p.add_argument("--keyfile-b", type=Path)
+    p.add_argument("--keyfile-a", type=Path, help="key file of database A")
+    p.add_argument("--keyfile-b", type=Path, help="key file of database B")
     p.add_argument("--label-a", help="name for A used throughout the UI, e.g. computer (default: file name)")
     p.add_argument("--label-b", help="name for B used throughout the UI, e.g. phone (default: file name)")
-    p.add_argument("--no-color", action="store_true")
+    p.add_argument("--no-color", action="store_true", help="plain output (also: NO_COLOR environment variable)")
+    p.add_argument("--version", action="version", version=f"kpmerge {__version__}")
     args = p.parse_args(argv)
 
-    if args.stats:
-        return stats_main([f for f in (args.a, args.b) if f is not None])
-    if args.b is None:
+    if args.b is None and not args.stats:
         p.error("two databases are needed for merging")
-    for f in (args.a, args.b):
-        if not f.is_file():
+    for f in (args.a, args.b, args.keyfile_a, args.keyfile_b):
+        if f is not None and not f.is_file():
             sys.exit(f"File not found: {f}")
+    if args.stats:
+        return stats_main([(args.a, args.keyfile_a), (args.b, args.keyfile_b)])
+    if args.a.resolve() == args.b.resolve():
+        p.error("both arguments are the same file")
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("kpmerge must run in an interactive terminal (redirected input/output could record "
                  "database contents).")
 
     screen = Screen()
+    session = {}
     screen.enter()
     try:
-        result = run_session(args, screen)
+        result = run_session(args, screen, session)
     except KeyboardInterrupt:
-        result = None
+        result = session.get("saved")
     except SystemExit:
         screen.leave()
-        print("Interrupted. Nothing was written.")
+        print(f"Interrupted. {session.get('saved', 'Nothing was written.')}")
         raise
     except Exception as e:  # show details only on the private screen
         traceback.print_exc()
@@ -1618,7 +1670,7 @@ def main(argv=None):
             pass
         screen.leave()
         print(f"Error: {type(e).__name__} (details were only shown on the private screen). "
-              f"The input files were not modified.")
+              f"{session.get('saved', 'The merge was not completed.')}")
         return 2
     screen.leave()
     if result is None:
@@ -1628,8 +1680,10 @@ def main(argv=None):
     return 0
 
 
-def run_session(args, screen: Screen) -> str | None:
-    """Interactive part, runs entirely on the private screen. Returns a content-free status line."""
+def run_session(args, screen: Screen, session: dict) -> str | None:
+    """Interactive part, runs entirely on the private screen. Returns a content-free status line.
+
+    session["saved"] is set to a status line as soon as the merged file exists."""
     label_a = args.label_a or args.a.stem
     label_b = args.label_b or args.b.stem
     if label_a == label_b:
@@ -1685,21 +1739,22 @@ def run_session(args, screen: Screen) -> str | None:
             print("  Passwords empty or not matching, try again.")
         kp_a.password, kp_a.keyfile = p1, None
 
-    ans = ui.ask(f"  Output file [{out_path}]: ")
-    if ans:
-        out_path = Path(ans).expanduser()
-    overwrite_input = out_path.resolve() in (args.a.resolve(), args.b.resolve())
-    if overwrite_input:
-        if ui.ask(f"  {out_path} is one of the INPUT files. Overwrite it (a .bak copy is made)? "
-                  f"Type 'yes': ") != "yes":
-            return None
-        shutil.copy2(out_path, out_path.with_suffix(out_path.suffix + ".bak"))
-    elif out_path.exists():
-        if ui.ask(f"  {out_path} exists. Overwrite? [y/N]: ").lower() != "y":
-            return None
-
+    inputs = {args.a.resolve(), args.b.resolve()}
+    out_path, overwrite_input = choose_output(ui, out_path, inputs)
     merger.apply()
-    save_db(kp_a, out_path)
+    while True:
+        try:
+            note = "input files not modified"
+            if overwrite_input:
+                bak = backup_path(out_path)
+                shutil.copy2(out_path, bak)
+                note = f"the overwritten input was backed up to {bak}"
+            save_db(kp_a, out_path)
+            break
+        except OSError as e:    # e.g. no permission, disk full: keep the decisions, ask again
+            ui.flash = f"  Could not write {out_path}: {e.strerror or type(e).__name__}. Enter another output file."
+            out_path, overwrite_input = choose_output(ui, out_path, inputs)
+    session["saved"] = f"Merged database written to {out_path} ({len(merger.items)} decisions applied; {note})."
     # verify by re-opening
     chk = PyKeePass(str(out_path), password=kp_a.password, keyfile=kp_a.keyfile)
     n_e = len([e for e in chk.entries if not e.is_a_history_entry])
@@ -1710,12 +1765,10 @@ def run_session(args, screen: Screen) -> str | None:
     report_compat(ui, chk, out_path)
     ui.out(s("  Entries: ", "b") + ui.counts(n_e))
     ui.out(f"  Groups:  {label_a}: {merger.n_groups_a}   {label_b}: {merger.n_groups_b}   merged: {n_g}")
-    bw = offer_slim_copy(ui, out_path, chk, {args.a.resolve(), args.b.resolve(), out_path.resolve()})
+    bw = offer_slim_copy(ui, out_path, chk, inputs | {out_path.resolve()})
     ui.out()
     ui.ask("  Press Enter to exit (this screen will be cleared)... ")
-    note = "a .bak copy of the overwritten input was made" if overwrite_input else "input files not modified"
-    return (f"Merged database written to {out_path} ({len(merger.items)} decisions applied; {note}).\n"
-            f"Entries: {ui.counts(n_e)}" + (f"\n{bw}" if bw else ""))
+    return f"{session['saved']}\nEntries: {ui.counts(n_e)}" + (f"\n{bw}" if bw else "")
 
 
 if __name__ == "__main__":

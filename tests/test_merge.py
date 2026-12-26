@@ -15,9 +15,17 @@ import kpmerge  # noqa: E402
 import make_test_dbs as mk  # noqa: E402
 
 
+@pytest.fixture(scope="session")
+def db_templates(tmp_path_factory):
+    d = tmp_path_factory.mktemp("templates")
+    mk.main(d)
+    return d
+
+
 @pytest.fixture()
-def dbs(tmp_path):
-    mk.main(tmp_path)
+def dbs(db_templates, tmp_path):
+    for f in db_templates.glob("*.kdbx"):   # creating them is slow (key derivation), copying is not
+        shutil.copy(f, tmp_path)
     return tmp_path
 
 
@@ -411,3 +419,95 @@ def test_strict_check_flags_pykeepass_style_times(tmp_path):
     kp2 = PyKeePass(str(tmp_path / "y.kdbx"), password="pw")
     assert kpmerge.strict_problems(kp2) == []
     assert kp2.find_entries(title="E", first=True).mtime.replace(microsecond=0) == e.mtime.replace(microsecond=0)
+
+
+@pytest.mark.parametrize("decision", ["a", "b"])
+def test_same_second_edits_keep_the_other_version(dbs, decision):
+    """Both sides changed an entry in the same second: the version not taken must still go to the history."""
+    for name, pw in (("A", "passA"), ("B", "passB")):
+        kp = PyKeePass(str(dbs / f"{name}.kdbx"), password=pw)
+        mk.edit(one(kp, "Bank"), mk.T4, password=f"same-second-{name}")
+        kp.save()
+    kp, _ = merge(dbs, decisions={"Bank": decision})
+    bank = one(kp, "Bank")
+    taken, other = ("A", "B") if decision == "a" else ("B", "A")
+    assert bank.password == f"same-second-{taken}"
+    assert [h.password for h in bank.history].count(f"same-second-{other}") == 1
+
+
+@pytest.mark.skipif(shutil.which("keepassxc-cli") is None, reason="keepassxc-cli not installed")
+@pytest.mark.parametrize("base_is_v3", [True, False])
+def test_mixed_formats(dbs, base_is_v3):
+    """KDBX 3.1 and KDBX 4 inputs can be combined; the result has the format of the first file."""
+    old = dbs / "old.kdbx"
+    _xc("db-create", "-p", str(old), stdin="pw\npw\n")
+    _xc("add", "-u", "u", "-p", str(old), "Legacy", stdin="pw\nlegacy-pw\n")
+    v3 = kpmerge.Db(PyKeePass(str(old), password="pw"), "old", old)
+    v4 = kpmerge.Db(PyKeePass(str(dbs / "B.kdbx"), password="passB"), "new", dbs / "B.kdbx")
+    assert v3.kp.version < (4, 0) <= v4.kp.version
+    first, second = (v3, v4) if base_is_v3 else (v4, v3)
+    m = kpmerge.Merger(first, second)
+    for it in m.plan():
+        it.decision = it.suggestion
+    m.apply()
+    out, pw = dbs / "mixed.kdbx", "pw" if base_is_v3 else "passB"
+    kpmerge.save_db(first.kp, out)
+    kp = PyKeePass(str(out), password=pw)
+    assert (kp.version < (4, 0)) == base_is_v3
+    assert kpmerge.strict_problems(kp) == []
+    assert one(kp, "Legacy").password == "legacy-pw"
+    assert one(kp, "Server").attachments[0].data == mk.ATTACHMENT
+    r = _xc("show", "-s", str(out), "Banking/Bank", stdin=pw + "\n")
+    assert b"bank-B-newest" in r.stdout, r.stderr
+
+
+def _to_output_prompt(dbs, *args):
+    pexpect = pytest.importorskip("pexpect")
+    c = pexpect.spawn(sys.executable, [str(ROOT / "kpmerge.py"), str(dbs / "A.kdbx"), str(dbs / "B.kdbx"),
+                                       "--no-color", *args], encoding="utf-8", timeout=60, dimensions=(200, 160))
+    for expect, send in [("Password for A", "passA"), ("Password for B", "passB"), ("Press Enter", ""),
+                         (r"Choice \[a\]: ", "!"), (r"\[y/N\]: ", "y"), ("Summary of the merge", None),
+                         ("Choice: ", "w"), (r"Choice \[a\]: ", "a"), ("Output file", None)]:
+        c.expect(expect)
+        if send is not None:
+            c.sendline(send)
+    return c, pexpect
+
+
+def test_cli_unusable_output_asks_again_and_interrupt_after_saving(dbs):
+    taken, good = dbs / "taken.kdbx", dbs / "good.kdbx"
+    taken.write_bytes(b"precious")
+    c, pexpect = _to_output_prompt(dbs)
+    c.sendline(str(dbs / "missing" / "x.kdbx"))
+    c.expect("does not exist")
+    c.expect("Output file")
+    c.sendline(str(taken))
+    c.expect(r"Overwrite\? \[y/N\]: ")
+    c.sendline("n")
+    c.expect("Output file")
+    c.sendline(str(good))
+    c.expect("Save a slimmed Bitwarden copy")
+    c.sendintr()                          # the merged file exists already, and the message must say so
+    c.expect("Merged database written to")
+    c.expect(pexpect.EOF)
+    assert taken.read_bytes() == b"precious"
+    assert one(PyKeePass(str(good), password="passA"), "GitHub").password == "gh-B-new"
+
+
+def test_cli_overwriting_an_input_keeps_every_backup(dbs):
+    a = dbs / "A.kdbx"
+    original, older = a.read_bytes(), dbs / "A.kdbx.bak"
+    older.write_bytes(b"older backup")
+    c, pexpect = _to_output_prompt(dbs, "-o", str(a))
+    c.sendline("")
+    c.expect("Type 'yes': ")
+    c.sendline("yes")
+    c.expect("Save a slimmed Bitwarden copy")
+    c.sendline("n")
+    c.expect("Press Enter to exit")
+    c.sendline("")
+    c.expect(r"backed up to .*A\.kdbx\.bak2")
+    c.expect(pexpect.EOF)
+    assert older.read_bytes() == b"older backup"
+    assert (dbs / "A.kdbx.bak2").read_bytes() == original
+    assert a.read_bytes() != original
